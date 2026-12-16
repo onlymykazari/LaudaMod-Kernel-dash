@@ -1,0 +1,66 @@
+Subject: [PATCH] kernfs: keep the ACK layout while using a standalone release flag
+
+The stable fix requires READ_ONCE/WRITE_ONCE and a recheck after acquiring
+the active reference. Use ACK's reserved storage for that byte. Retain
+the old private bitfield solely for layout compatibility.
+
+--- a/include/linux/kernfs.h
++++ b/include/linux/kernfs.h
+@@ -272,10 +272,10 @@
+ 
+ 	size_t			atomic_write_len;
+ 	bool			mmapped:1;
+-	bool			released;
++	bool			released:1; /* old private bit, no longer used */
+ 	const struct vm_operations_struct *vm_ops;
+ 
+-	ANDROID_KABI_RESERVE(1);
++	ANDROID_KABI_USE(1, bool release_done);
+ };
+ 
+ struct kernfs_ops {
+--- a/fs/kernfs/file.c
++++ b/fs/kernfs/file.c
+@@ -74,14 +74,14 @@
+ static struct kernfs_open_file *kernfs_get_active_of(struct kernfs_open_file *of)
+ {
+ 	/* Skip if file was already released */
+-	if (unlikely(READ_ONCE(of->released)))
++	if (unlikely(READ_ONCE(of->release_done)))
+ 		return NULL;
+ 
+ 	if (!kernfs_get_active(of->kn))
+ 		return NULL;
+ 
+ 	/* @of may have been drained in between: recheck. */
+-	if (unlikely(READ_ONCE(of->released))) {
++	if (unlikely(READ_ONCE(of->release_done))) {
+ 		kernfs_put_active(of->kn);
+ 		return NULL;
+ 	}
+@@ -645,7 +645,7 @@
+ 
+ 	if (of) {
+ 		if (kn->flags & KERNFS_HAS_RELEASE) {
+-			WARN_ON_ONCE(of->released == open_failed);
++			WARN_ON_ONCE(of->release_done == open_failed);
+ 			if (open_failed)
+ 				on->nr_to_release--;
+ 		}
+@@ -803,14 +803,14 @@
+ 	 */
+ 	lockdep_assert_held(kernfs_open_file_mutex_ptr(kn));
+ 
+-	if (!of->released) {
++	if (!of->release_done) {
+ 		/*
+ 		 * A file is never detached without being released and we
+ 		 * need to be able to release files which are deactivated
+ 		 * and being drained.  Don't use kernfs_ops().
+ 		 */
+ 		kn->attr.ops->release(of);
+-		WRITE_ONCE(of->released, true);
++		WRITE_ONCE(of->release_done, true);
+ 		of_on(of)->nr_to_release--;
+ 	}
+ }

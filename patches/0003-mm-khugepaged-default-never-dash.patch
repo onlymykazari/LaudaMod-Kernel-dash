@@ -1,0 +1,22 @@
+From: REDMI Turbo 5 Max Native High-Refresh Project
+Subject: [PATCH] mm/huge_memory: default THP to never at boot to prevent khugepaged standby spin
+
+On REDMI Turbo 5 Max (MT6991 / HyperOS 4.0), leaving THP defaulted to madvise
+triggers sustained khugepaged scanning during idle standby (3-4W standby drain).
+Default transparent_hugepage_flags to disabled at boot while preserving full
+CONFIG_TRANSPARENT_HUGEPAGE=y KMI ABI and runtime sysfs control via
+/sys/kernel/mm/transparent_hugepage/enabled.
+
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -63,9 +63,6 @@ unsigned long transparent_hugepage_flags __read_mostly =
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS
+ 	(1<<TRANSPARENT_HUGEPAGE_FLAG)|
+ #endif
+-#ifdef CONFIG_TRANSPARENT_HUGEPAGE_MADVISE
+-	(1<<TRANSPARENT_HUGEPAGE_REQ_MADV_FLAG)|
+-#endif
+ 	(1<<TRANSPARENT_HUGEPAGE_DEFRAG_REQ_MADV_FLAG)|
+ 	(1<<TRANSPARENT_HUGEPAGE_DEFRAG_KHUGEPAGED_FLAG)|
+ 	(1<<TRANSPARENT_HUGEPAGE_USE_ZERO_PAGE_FLAG);

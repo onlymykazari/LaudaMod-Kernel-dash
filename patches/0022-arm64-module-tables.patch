@@ -1,0 +1,131 @@
+Subject: [PATCH] arm64: prepare module and vmalloc tables before driver use
+
+On dash, set_swapper_pgd faulted first during modprobe and later in the
+camera DMA-BUF vmap path. Prepare upper-level tables at subsys init
+using pmd_alloc. Limit the additional vmalloc pass to 39-bit, 4 KiB
+three-level arm64. Check the result without allocations at late init.
+Leave KASLR, leaf permissions and mapping lifetimes unchanged.
+
+--- a/arch/arm64/kernel/module.c
++++ b/arch/arm64/kernel/module.c
+@@ -32,6 +32,40 @@
+ static u64 module_plt_base __ro_after_init = 0;
+ 
+ /*
++ * With three levels, installing a missing PMD table changes swapper_pg_dir.
++ * Prepare module and vmap ranges before userspace loads DMA heap and
++ * camera drivers. This installs no leaf mappings and leaves KASLR, KASAN
++ * and the normal module allocator and permission transitions intact.
++ */
++static bool arm64_window_ready(unsigned long addr, unsigned long size,
++				bool prepare)
++{
++#if CONFIG_PGTABLE_LEVELS == 3 && PAGE_SHIFT == 12
++	unsigned long end = addr + size;
++
++	if (!addr || end <= addr)
++		return false;
++	do {
++		pgd_t *pgd = pgd_offset_k(addr);
++		p4d_t *p4d = p4d_offset(pgd, addr);
++		pud_t *pud = pud_offset(p4d, addr);
++		pud_t entry = READ_ONCE(*pud);
++
++		if (pud_none(entry) && prepare) {
++			if (!pmd_alloc(&init_mm, pud, addr))
++				return false;
++			entry = READ_ONCE(*pud);
++		}
++		if (!pud_present(entry) || pud_bad(entry) ||
++		    !virt_addr_valid(pmd_offset(pud, addr)))
++			return false;
++		addr = pgd_addr_end(addr, end);
++	} while (addr != end);
++#endif
++	return true;
++}
++
++/*
+  * Choose a random page-aligned base address for a window of 'size' bytes which
+  * entirely contains the interval [start, end - 1].
+  */
+@@ -47,6 +81,39 @@
+ 
+ 	return start - pgoff * PAGE_SIZE;
+ }
++
++#if CONFIG_ARM64_VA_BITS == 39 && CONFIG_PGTABLE_LEVELS == 3 && PAGE_SHIFT == 12
++/*
++ * DMA-BUF exporters call vmap() outside the randomized module ranges.
++ * One PMD page per 1 GiB of virtual space, at most 1 MiB on dash.
++ * Leave all leaf mappings and their lifetimes to the normal vmap path.
++ */
++static int __init dash_vmap_tables_init(void)
++{
++	BUILD_BUG_ON(VMALLOC_END <= VMALLOC_START);
++	BUILD_BUG_ON((VMALLOC_END - 1 - (VMALLOC_START & PGDIR_MASK)) /
++		     PGDIR_SIZE >= 256);
++	if (!arm64_window_ready(VMALLOC_START, VMALLOC_END - VMALLOC_START,
++				true)) {
++		pr_err("cannot prepare vmap tables\n");
++		return -ENOMEM;
++	}
++	return 0;
++}
++subsys_initcall(dash_vmap_tables_init);
++
++static int __init dash_vmap_tables_check(void)
++{
++	if (!arm64_window_ready(VMALLOC_START, VMALLOC_END - VMALLOC_START,
++				false)) {
++		pr_err("incomplete vmap tables\n");
++		return -EINVAL;
++	}
++	pr_info("vmap tables verified before userspace\n");
++	return 0;
++}
++late_initcall(dash_vmap_tables_check);
++#endif
+ 
+ /*
+  * Modules may directly reference data and text anywhere within the kernel
+@@ -103,6 +170,19 @@
+ 		module_plt_base = random_bounding_box(SZ_2G, min, max);
+ 	}
+ 
++	if (module_direct_base &&
++	    !arm64_window_ready(module_direct_base, SZ_128M, true)) {
++		pr_err("cannot prepare direct module tables\n");
++		module_direct_base = 0;
++	}
++	if (module_plt_base &&
++	    !arm64_window_ready(module_plt_base, SZ_2G, true)) {
++		pr_err("cannot prepare PLT module tables\n");
++		module_plt_base = 0;
++	}
++	pr_info("early module tables direct=%d plt=%d\n",
++		!!module_direct_base, !!module_plt_base);
++
+ 	pr_info("%llu pages in range for non-PLT usage",
+ 		module_direct_base ? (SZ_128M - kernel_size) / PAGE_SIZE : 0);
+ 	pr_info("%llu pages in range for PLT usage",
+@@ -120,7 +200,8 @@
+ 	 * Where possible, prefer to allocate within direct branch range of the
+ 	 * kernel such that no PLTs are necessary.
+ 	 */
+-	if (module_direct_base) {
++	if (module_direct_base &&
++	    arm64_window_ready(module_direct_base, SZ_128M, false)) {
+ 		p = __vmalloc_node_range(size, MODULE_ALIGN,
+ 					 module_direct_base,
+ 					 module_direct_base + SZ_128M,
+@@ -129,7 +210,8 @@
+ 					 __builtin_return_address(0));
+ 	}
+ 
+-	if (!p && module_plt_base) {
++	if (!p && module_plt_base &&
++	    arm64_window_ready(module_plt_base, SZ_2G, false)) {
+ 		p = __vmalloc_node_range(size, MODULE_ALIGN,
+ 					 module_plt_base,
+ 					 module_plt_base + SZ_2G,

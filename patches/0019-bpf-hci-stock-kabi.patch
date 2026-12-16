@@ -1,0 +1,140 @@
+Subject: [PATCH] bpf, bluetooth: preserve ACK link callbacks and flag storage
+
+Give the link-info syscall a full-size buffer for the stable uprobe data.
+Keep the old callback object as a union member. Only the new callback
+uses the extended member, and userspace sees the stable layout.
+Follow ACK's existing flag allocation and verify bitmap capacity.
+
+--- a/include/uapi/linux/bpf.h
++++ b/include/uapi/linux/bpf.h
+@@ -6501,6 +6501,17 @@
+ 	__u32 kernel_btf;
+ } __attribute__((aligned(8)));
+ 
++struct bpf_uprobe_multi_info {
++	__aligned_u64 path;
++	__aligned_u64 offsets;
++	__aligned_u64 ref_ctr_offsets;
++	__aligned_u64 cookies;
++	__u32 path_size; /* in/out: real path size on success, including zero byte */
++	__u32 count; /* in/out: uprobe_multi offsets/ref_ctr_offsets/cookies count */
++	__u32 flags;
++	__u32 pid;
++};
++
+ struct bpf_link_info {
+ 	__u32 type;
+ 	__u32 id;
+@@ -6564,16 +6575,9 @@
+ 			__u32 count; /* in/out: kprobe_multi function count */
+ 			__u32 flags;
+ 		} kprobe_multi;
+-		struct {
+-			__aligned_u64 path;
+-			__aligned_u64 offsets;
+-			__aligned_u64 ref_ctr_offsets;
+-			__aligned_u64 cookies;
+-			__u32 path_size; /* in/out: real path size on success, including zero byte */
+-			__u32 count; /* in/out: uprobe_multi offsets/ref_ctr_offsets/cookies count */
+-			__u32 flags;
+-			__u32 pid;
+-		} uprobe_multi;
++#ifndef __KERNEL__
++		struct bpf_uprobe_multi_info uprobe_multi;
++#endif
+ 		struct {
+ 			__u32 type; /* enum bpf_perf_event_type */
+ 			__u32 :32;
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -1582,6 +1582,17 @@
+ 	};
+ };
+ 
++/* Only the syscall and its uprobe callback need the extended UAPI size. */
++union bpf_link_info_storage {
++	struct bpf_link_info info;
++	struct {
++		u8 prefix[offsetof(struct bpf_link_info, kprobe_multi)];
++		struct bpf_uprobe_multi_info uprobe_multi;
++	};
++};
++static_assert(offsetof(union bpf_link_info_storage, uprobe_multi) == 16);
++static_assert(sizeof(union bpf_link_info_storage) == 64);
++
+ struct bpf_link_ops {
+ 	void (*release)(struct bpf_link *link);
+ 	/* deallocate link resources callback, called without RCU grace period
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -4762,8 +4762,8 @@
+ 				  const union bpf_attr *attr,
+ 				  union bpf_attr __user *uattr)
+ {
+-	struct bpf_link_info __user *uinfo = u64_to_user_ptr(attr->info.info);
+-	struct bpf_link_info info;
++	void __user *uinfo = u64_to_user_ptr(attr->info.info);
++	union bpf_link_info_storage info;
+ 	const struct bpf_prog *prog;
+ 	u32 info_len = attr->info.info_len;
+ 	int err;
+@@ -4777,17 +4777,17 @@
+ 	if (copy_from_user(&info, uinfo, info_len))
+ 		return -EFAULT;
+ 
+-	info.type = link->type;
+-	info.id = link->id;
++	info.info.type = link->type;
++	info.info.id = link->id;
+ 
+ 	rcu_read_lock();
+ 	prog = READ_ONCE(link->prog);
+ 	if (prog)
+-		info.prog_id = prog->aux->id;
++		info.info.prog_id = prog->aux->id;
+ 	rcu_read_unlock();
+ 
+ 	if (link->ops->fill_link_info) {
+-		err = link->ops->fill_link_info(link, &info);
++		err = link->ops->fill_link_info(link, &info.info);
+ 		if (err)
+ 			return err;
+ 	}
+--- a/kernel/trace/bpf_trace.c
++++ b/kernel/trace/bpf_trace.c
+@@ -3127,8 +3127,9 @@
+ }
+ 
+ static int bpf_uprobe_multi_link_fill_link_info(const struct bpf_link *link,
+-						struct bpf_link_info *info)
+-{
++						struct bpf_link_info *base)
++{
++	union bpf_link_info_storage *info = container_of(base, union bpf_link_info_storage, info);
+ 	u64 __user *uref_ctr_offsets = u64_to_user_ptr(info->uprobe_multi.ref_ctr_offsets);
+ 	u64 __user *ucookies = u64_to_user_ptr(info->uprobe_multi.cookies);
+ 	u64 __user *uoffsets = u64_to_user_ptr(info->uprobe_multi.offsets);
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -443,9 +443,8 @@
+ 	HCI_MESH_SENDING,
+ #ifndef __GENKSYMS__
+ 	HCI_SCO_FLOWCTL,
++	HCI_LE_SCAN_RESTARTING,
+ #endif
+-
+-	HCI_LE_SCAN_RESTARTING,
+ 
+ 	__HCI_NUM_FLAGS,
+ };
+--- a/include/net/bluetooth/hci_core.h
++++ b/include/net/bluetooth/hci_core.h
+@@ -348,6 +348,8 @@
+ };
+ 
+ #define HCI_MAX_PAGES	3
++
++static_assert(BITS_TO_LONGS(__HCI_NUM_FLAGS) == BITS_TO_LONGS(HCI_MESH_SENDING + 1));
+ 
+ struct hci_dev {
+ 	struct list_head list;

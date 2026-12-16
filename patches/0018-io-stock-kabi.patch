@@ -1,0 +1,544 @@
+Subject: [PATCH] io: keep the Android 15 ABI with the stable lifetime and size fixes
+
+Store the new io_uring locks and grace-period callbacks in the private
+allocation. Leave all public offsets intact. Use a checked inline entry
+for new import_iovec calls so the original module entry remains usable
+and a large native count cannot truncate to a smaller valid value.
+
+--- a/include/linux/io_uring_types.h
++++ b/include/linux/io_uring_types.h
+@@ -61,9 +61,6 @@
+ 	atomic_t			in_cancel;
+ 	atomic_t			inflight_tracked;
+ 	struct percpu_counter		inflight;
+-
+-	/* the tctx is freed after a grace period, see io_put_task() */
+-	struct rcu_head			rcu;
+ 
+ 	struct { /* task_work */
+ 		struct llist_head	task_list;
+@@ -300,7 +297,7 @@
+ 
+ 	/* timeouts */
+ 	struct {
+-		raw_spinlock_t		timeout_lock;
++		spinlock_t		timeout_lock;
+ 		struct list_head	timeout_list;
+ 		struct list_head	ltimeout_list;
+ 		unsigned		cq_last_tm_flush;
+@@ -360,19 +357,11 @@
+ 	struct user_struct		*user;
+ 	struct mm_struct		*mm_account;
+ 
+-	/*
+-	 * List of tctx nodes for this ctx, protected by tctx_lock. For
+-	 * cancelation purposes, nests under uring_lock.
+-	 */
+-	struct list_head		tctx_list;
+-	struct mutex			tctx_lock;
+-
+ 	/* ctx exit and cancelation */
+ 	struct llist_head		fallback_llist;
+ 	struct delayed_work		fallback_work;
+ 	struct work_struct		exit_work;
+-	/* the ctx is freed after a grace period, see io_uring_del_tctx_node() */
+-	struct rcu_head			rcu;
++	struct list_head		tctx_list;
+ 	struct completion		ref_comp;
+ 
+ 	/* io-wq management, e.g. thread count */
+--- a/io_uring/io_uring.h
++++ b/io_uring/io_uring.h
+@@ -11,6 +11,19 @@
+ #include "io-wq.h"
+ #include "slist.h"
+ #include "filetable.h"
++
++/* Keep the ACK types embedded at offset zero for existing modules. */
++struct io_ring_storage {
++	struct io_ring_ctx ctx;
++	struct mutex tctx_lock;
++	raw_spinlock_t timeout_lock;
++	struct rcu_head rcu;
++};
++
++static inline struct io_ring_storage *io_ring_storage(struct io_ring_ctx *ctx)
++{
++	return container_of(ctx, struct io_ring_storage, ctx);
++}
+ 
+ #ifndef CREATE_TRACE_POINTS
+ #include <trace/events/io_uring.h>
+--- a/io_uring/io_uring.c
++++ b/io_uring/io_uring.c
+@@ -224,9 +224,9 @@
+ 	 * Protect against races with linked timeouts. REQ_F_LINK_TIMEOUT can't
+ 	 * tell if there is one: an io-wq worker may set it during the walk.
+ 	 */
+-	raw_spin_lock_irq(&ctx->timeout_lock);
++	raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	matched = io_match_linked(head);
+-	raw_spin_unlock_irq(&ctx->timeout_lock);
++	raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	return matched;
+ }
+ 
+@@ -286,7 +286,7 @@
+ 	struct io_ring_ctx *ctx;
+ 	int hash_bits;
+ 
+-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	ctx = kzalloc(sizeof(struct io_ring_storage), GFP_KERNEL);
+ 	if (!ctx)
+ 		return NULL;
+ 
+@@ -325,7 +325,7 @@
+ 	init_waitqueue_head(&ctx->poll_wq);
+ 	init_waitqueue_head(&ctx->rsrc_quiesce_wq);
+ 	spin_lock_init(&ctx->completion_lock);
+-	raw_spin_lock_init(&ctx->timeout_lock);
++	raw_spin_lock_init(&io_ring_storage(ctx)->timeout_lock);
+ 	INIT_WQ_LIST(&ctx->iopoll_list);
+ 	INIT_LIST_HEAD(&ctx->io_buffers_pages);
+ 	INIT_LIST_HEAD(&ctx->io_buffers_comp);
+@@ -335,7 +335,7 @@
+ 	INIT_LIST_HEAD(&ctx->rsrc_ref_list);
+ 	init_llist_head(&ctx->work_llist);
+ 	INIT_LIST_HEAD(&ctx->tctx_list);
+-	mutex_init(&ctx->tctx_lock);
++	mutex_init(&io_ring_storage(ctx)->tctx_lock);
+ 	ctx->submit_state.free_list.next = NULL;
+ 	INIT_WQ_LIST(&ctx->locked_free_list);
+ 	INIT_DELAYED_WORK(&ctx->fallback_work, io_fallback_req_func);
+@@ -464,10 +464,10 @@
+ 	if (req->flags & REQ_F_LINK_TIMEOUT) {
+ 		struct io_ring_ctx *ctx = req->ctx;
+ 
+-		raw_spin_lock_irq(&ctx->timeout_lock);
++		raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 		io_for_each_link(cur, req)
+ 			io_prep_async_work(cur);
+-		raw_spin_unlock_irq(&ctx->timeout_lock);
++		raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	} else {
+ 		io_for_each_link(cur, req)
+ 			io_prep_async_work(cur);
+@@ -3215,7 +3215,7 @@
+ 	kfree(ctx->cancel_table_locked.hbs);
+ 	xa_destroy(&ctx->io_bl_xa);
+ 	xa_destroy(&ctx->personalities);
+-	kfree_rcu(ctx, rcu);
++	kfree_rcu(io_ring_storage(ctx), rcu);
+ }
+ 
+ static __cold void io_activate_pollwq_cb(struct callback_head *cb)
+@@ -3403,7 +3403,7 @@
+ 	exit.ctx = ctx;
+ 
+ 	mutex_lock(&ctx->uring_lock);
+-	mutex_lock(&ctx->tctx_lock);
++	mutex_lock(&io_ring_storage(ctx)->tctx_lock);
+ 	while (!list_empty(&ctx->tctx_list)) {
+ 		WARN_ON_ONCE(time_after(jiffies, timeout));
+ 
+@@ -3415,7 +3415,7 @@
+ 		if (WARN_ON_ONCE(ret))
+ 			continue;
+ 
+-		mutex_unlock(&ctx->tctx_lock);
++		mutex_unlock(&io_ring_storage(ctx)->tctx_lock);
+ 		mutex_unlock(&ctx->uring_lock);
+ 		/*
+ 		 * See comment above for
+@@ -3432,9 +3432,9 @@
+ 		if (exit.in_cancel)
+ 			schedule_timeout_idle(HZ / 20);
+ 		mutex_lock(&ctx->uring_lock);
+-		mutex_lock(&ctx->tctx_lock);
+-	}
+-	mutex_unlock(&ctx->tctx_lock);
++		mutex_lock(&io_ring_storage(ctx)->tctx_lock);
++	}
++	mutex_unlock(&io_ring_storage(ctx)->tctx_lock);
+ 	mutex_unlock(&ctx->uring_lock);
+ 	spin_lock(&ctx->completion_lock);
+ 	spin_unlock(&ctx->completion_lock);
+@@ -3534,7 +3534,7 @@
+ 	bool ret = false;
+ 
+ 	mutex_lock(&ctx->uring_lock);
+-	mutex_lock(&ctx->tctx_lock);
++	mutex_lock(&io_ring_storage(ctx)->tctx_lock);
+ 	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
+ 		struct io_uring_task *tctx = node->task->io_uring;
+ 
+@@ -3547,7 +3547,7 @@
+ 		cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_ctx_cb, ctx, true);
+ 		ret |= (cret != IO_WQ_CANCEL_NOTFOUND);
+ 	}
+-	mutex_unlock(&ctx->tctx_lock);
++	mutex_unlock(&io_ring_storage(ctx)->tctx_lock);
+ 	mutex_unlock(&ctx->uring_lock);
+ 
+ 	return ret;
+@@ -4684,7 +4684,7 @@
+ 		return 0;
+ 
+ 	/* now propagate the restriction to all registered users */
+-	mutex_lock(&ctx->tctx_lock);
++	mutex_lock(&io_ring_storage(ctx)->tctx_lock);
+ 	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
+ 		struct io_uring_task *tctx = node->task->io_uring;
+ 
+@@ -4696,7 +4696,7 @@
+ 		/* ignore errors, it always returns zero anyway */
+ 		(void)io_wq_max_workers(tctx->io_wq, new_count);
+ 	}
+-	mutex_unlock(&ctx->tctx_lock);
++	mutex_unlock(&io_ring_storage(ctx)->tctx_lock);
+ 	return 0;
+ err:
+ 	if (sqd) {
+--- a/io_uring/tctx.c
++++ b/io_uring/tctx.c
+@@ -11,6 +11,11 @@
+ 
+ #include "io_uring.h"
+ #include "tctx.h"
++
++struct io_task_storage {
++	struct io_uring_task tctx;
++	struct rcu_head rcu;
++};
+ 
+ static struct io_wq *io_init_wq_offload(struct io_ring_ctx *ctx,
+ 					struct task_struct *task)
+@@ -65,7 +70,7 @@
+ 	WARN_ON_ONCE(tctx->cached_refs);
+ 
+ 	percpu_counter_destroy(&tctx->inflight);
+-	kfree_rcu(tctx, rcu);
++	kfree_rcu(container_of(tctx, struct io_task_storage, tctx), rcu);
+ 	tsk->io_uring = NULL;
+ }
+ 
+@@ -75,7 +80,7 @@
+ 	struct io_uring_task *tctx;
+ 	int ret;
+ 
+-	tctx = kzalloc(sizeof(*tctx), GFP_KERNEL);
++	tctx = kzalloc(sizeof(struct io_task_storage), GFP_KERNEL);
+ 	if (unlikely(!tctx))
+ 		return -ENOMEM;
+ 
+@@ -138,9 +143,9 @@
+ 			return ret;
+ 		}
+ 
+-		mutex_lock(&ctx->tctx_lock);
++		mutex_lock(&io_ring_storage(ctx)->tctx_lock);
+ 		list_add(&node->ctx_node, &ctx->tctx_list);
+-		mutex_unlock(&ctx->tctx_lock);
++		mutex_unlock(&io_ring_storage(ctx)->tctx_lock);
+ 	}
+ 	return 0;
+ }
+@@ -178,11 +183,11 @@
+ 	WARN_ON_ONCE(current != node->task);
+ 	WARN_ON_ONCE(list_empty(&node->ctx_node));
+ 
+-	mutex_lock(&node->ctx->tctx_lock);
++	mutex_lock(&io_ring_storage(node->ctx)->tctx_lock);
+ 	list_del(&node->ctx_node);
+ 	/* keeps the ctx until the unlock is done, see io_ring_ctx_free() */
+ 	rcu_read_lock();
+-	mutex_unlock(&node->ctx->tctx_lock);
++	mutex_unlock(&io_ring_storage(node->ctx)->tctx_lock);
+ 	rcu_read_unlock();
+ 
+ 	if (tctx->last == node->ctx)
+--- a/io_uring/timeout.c
++++ b/io_uring/timeout.c
+@@ -79,11 +79,11 @@
+ 						     IORING_CQE_F_MORE);
+ 		if (filled) {
+ 			/* re-arm timer */
+-			raw_spin_lock_irq(&ctx->timeout_lock);
++			raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 			list_add(&timeout->list, ctx->timeout_list.prev);
+ 			data->timer.function = io_timeout_fn;
+ 			hrtimer_start(&data->timer, timespec64_to_ktime(data->ts), data->mode);
+-			raw_spin_unlock_irq(&ctx->timeout_lock);
++			raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 			return;
+ 		}
+ 	}
+@@ -112,7 +112,7 @@
+ }
+ 
+ static void io_kill_timeout(struct io_kiocb *req, struct list_head *list)
+-	__must_hold(&req->ctx->timeout_lock)
++	__must_hold(&io_ring_storage(req->ctx)->timeout_lock)
+ {
+ 	struct io_timeout_data *io = req->async_data;
+ 
+@@ -131,7 +131,7 @@
+ 	LIST_HEAD(list);
+ 	u32 seq;
+ 
+-	raw_spin_lock_irq(&ctx->timeout_lock);
++	raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	seq = ctx->cached_cq_tail - atomic_read(&ctx->cq_timeouts);
+ 
+ 	/*
+@@ -164,7 +164,7 @@
+ 		io_kill_timeout(req, &list);
+ 	}
+ 	ctx->cq_last_tm_flush = seq;
+-	raw_spin_unlock_irq(&ctx->timeout_lock);
++	raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	io_flush_killed_timeouts(&list, 0);
+ }
+ 
+@@ -231,9 +231,9 @@
+ 	} else if (req->flags & REQ_F_LINK_TIMEOUT) {
+ 		struct io_ring_ctx *ctx = req->ctx;
+ 
+-		raw_spin_lock_irq(&ctx->timeout_lock);
++		raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 		link = io_disarm_linked_timeout(req);
+-		raw_spin_unlock_irq(&ctx->timeout_lock);
++		raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 		if (link)
+ 			io_req_queue_tw_complete(link, -ECANCELED);
+ 	}
+@@ -245,7 +245,7 @@
+ struct io_kiocb *__io_disarm_linked_timeout(struct io_kiocb *req,
+ 					    struct io_kiocb *link)
+ 	__must_hold(&req->ctx->completion_lock)
+-	__must_hold(&req->ctx->timeout_lock)
++	__must_hold(&io_ring_storage(req->ctx)->timeout_lock)
+ {
+ 	struct io_timeout_data *io = link->async_data;
+ 	struct io_timeout *timeout = io_kiocb_to_cmd(link, struct io_timeout);
+@@ -269,11 +269,11 @@
+ 	struct io_ring_ctx *ctx = req->ctx;
+ 	unsigned long flags;
+ 
+-	raw_spin_lock_irqsave(&ctx->timeout_lock, flags);
++	raw_spin_lock_irqsave(&io_ring_storage(ctx)->timeout_lock, flags);
+ 	list_del_init(&timeout->list);
+ 	atomic_set(&req->ctx->cq_timeouts,
+ 		atomic_read(&req->ctx->cq_timeouts) + 1);
+-	raw_spin_unlock_irqrestore(&ctx->timeout_lock, flags);
++	raw_spin_unlock_irqrestore(&io_ring_storage(ctx)->timeout_lock, flags);
+ 
+ 	if (!(data->flags & IORING_TIMEOUT_ETIME_SUCCESS))
+ 		req_set_fail(req);
+@@ -286,7 +286,7 @@
+ 
+ static struct io_kiocb *io_timeout_find(struct io_ring_ctx *ctx,
+ 					struct io_cancel_data *cd)
+-	__must_hold(&ctx->timeout_lock)
++	__must_hold(&io_ring_storage(ctx)->timeout_lock)
+ {
+ 	struct io_timeout *timeout;
+ 
+@@ -301,7 +301,7 @@
+ 
+ static struct io_kiocb *io_timeout_extract(struct io_ring_ctx *ctx,
+ 					   struct io_cancel_data *cd)
+-	__must_hold(&ctx->timeout_lock)
++	__must_hold(&io_ring_storage(ctx)->timeout_lock)
+ {
+ 	struct io_kiocb *req = io_timeout_find(ctx, cd);
+ 	struct io_timeout *timeout;
+@@ -323,12 +323,12 @@
+ {
+ 	struct io_kiocb *req;
+ 
+-	raw_spin_lock_irq(&ctx->timeout_lock);
++	raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	req = io_timeout_extract(ctx, cd);
+ 	if (!IS_ERR(req))
+ 		atomic_set(&ctx->cq_timeouts,
+ 			   atomic_read(&ctx->cq_timeouts) + 1);
+-	raw_spin_unlock_irq(&ctx->timeout_lock);
++	raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 
+ 	if (IS_ERR(req))
+ 		return PTR_ERR(req);
+@@ -370,7 +370,7 @@
+ 	struct io_ring_ctx *ctx = req->ctx;
+ 	unsigned long flags;
+ 
+-	raw_spin_lock_irqsave(&ctx->timeout_lock, flags);
++	raw_spin_lock_irqsave(&io_ring_storage(ctx)->timeout_lock, flags);
+ 	prev = timeout->head;
+ 	timeout->head = NULL;
+ 
+@@ -385,7 +385,7 @@
+ 	}
+ 	list_del(&timeout->list);
+ 	timeout->prev = prev;
+-	raw_spin_unlock_irqrestore(&ctx->timeout_lock, flags);
++	raw_spin_unlock_irqrestore(&io_ring_storage(ctx)->timeout_lock, flags);
+ 
+ 	req->io_task_work.func = io_req_task_link_timeout;
+ 	io_req_task_work_add(req);
+@@ -410,7 +410,7 @@
+ 
+ static int io_linked_timeout_update(struct io_ring_ctx *ctx, __u64 user_data,
+ 				    struct timespec64 *ts, enum hrtimer_mode mode)
+-	__must_hold(&ctx->timeout_lock)
++	__must_hold(&io_ring_storage(ctx)->timeout_lock)
+ {
+ 	struct io_timeout_data *io;
+ 	struct io_timeout *timeout;
+@@ -438,7 +438,7 @@
+ 
+ static int io_timeout_update(struct io_ring_ctx *ctx, __u64 user_data,
+ 			     struct timespec64 *ts, enum hrtimer_mode mode)
+-	__must_hold(&ctx->timeout_lock)
++	__must_hold(&io_ring_storage(ctx)->timeout_lock)
+ {
+ 	struct io_cancel_data cd = { .ctx = ctx, .data = user_data, };
+ 	struct io_kiocb *req = io_timeout_find(ctx, &cd);
+@@ -525,12 +525,12 @@
+ 	} else {
+ 		enum hrtimer_mode mode = io_translate_timeout_mode(tr->flags);
+ 
+-		raw_spin_lock_irq(&ctx->timeout_lock);
++		raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 		if (tr->ltimeout)
+ 			ret = io_linked_timeout_update(ctx, tr->addr, &tr->ts, mode);
+ 		else
+ 			ret = io_timeout_update(ctx, tr->addr, &tr->ts, mode);
+-		raw_spin_unlock_irq(&ctx->timeout_lock);
++		raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	}
+ 
+ 	if (ret < 0)
+@@ -629,11 +629,11 @@
+ 	struct list_head *entry;
+ 	u32 tail, base, off = timeout->off;
+ 
+-	raw_spin_lock_irq(&ctx->timeout_lock);
++	raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 
+ 	/* the list is searched under ->timeout_lock, see io_wq_cancel_seen() */
+ 	if (__io_wq_cancel_seen(req, issue_flags)) {
+-		raw_spin_unlock_irq(&ctx->timeout_lock);
++		raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 		io_req_task_queue_fail(req, -ECANCELED);
+ 		return IOU_ISSUE_SKIP_COMPLETE;
+ 	}
+@@ -689,7 +689,7 @@
+ 	list_add(&timeout->list, entry);
+ 	data->timer.function = io_timeout_fn;
+ 	hrtimer_start(&data->timer, timespec64_to_ktime(data->ts), data->mode);
+-	raw_spin_unlock_irq(&ctx->timeout_lock);
++	raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	return IOU_ISSUE_SKIP_COMPLETE;
+ }
+ 
+@@ -698,7 +698,7 @@
+ 	struct io_timeout *timeout = io_kiocb_to_cmd(req, struct io_timeout);
+ 	struct io_ring_ctx *ctx = req->ctx;
+ 
+-	raw_spin_lock_irq(&ctx->timeout_lock);
++	raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	/*
+ 	 * If the back reference is NULL, then our linked request finished
+ 	 * before we got a chance to setup the timer
+@@ -711,14 +711,14 @@
+ 				data->mode);
+ 		list_add_tail(&timeout->list, &ctx->ltimeout_list);
+ 	}
+-	raw_spin_unlock_irq(&ctx->timeout_lock);
++	raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	/* drop submission reference */
+ 	io_put_req(req);
+ }
+ 
+ static bool io_match_task(struct io_kiocb *head, struct task_struct *task,
+ 			  bool cancel_all)
+-	__must_hold(&head->ctx->timeout_lock)
++	__must_hold(&io_ring_storage(head->ctx)->timeout_lock)
+ {
+ 	struct io_kiocb *req;
+ 
+@@ -746,14 +746,14 @@
+ 	 * timeout_lockfirst to keep locking ordering.
+ 	 */
+ 	spin_lock(&ctx->completion_lock);
+-	raw_spin_lock_irq(&ctx->timeout_lock);
++	raw_spin_lock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	list_for_each_entry_safe(timeout, tmp, &ctx->timeout_list, list) {
+ 		struct io_kiocb *req = cmd_to_io_kiocb(timeout);
+ 
+ 		if (io_match_task(req, tsk, cancel_all))
+ 			io_kill_timeout(req, &list);
+ 	}
+-	raw_spin_unlock_irq(&ctx->timeout_lock);
++	raw_spin_unlock_irq(&io_ring_storage(ctx)->timeout_lock);
+ 	spin_unlock(&ctx->completion_lock);
+ 
+ 	return io_flush_killed_timeouts(&list, -ECANCELED);
+--- a/io_uring/cancel.c
++++ b/io_uring/cancel.c
+@@ -178,7 +178,7 @@
+ 	/* slow path, try all io-wq's */
+ 	__set_current_state(TASK_RUNNING);
+ 	io_ring_submit_lock(ctx, issue_flags);
+-	mutex_lock(&ctx->tctx_lock);
++	mutex_lock(&io_ring_storage(ctx)->tctx_lock);
+ 	ret = -ENOENT;
+ 	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
+ 		struct io_uring_task *tctx = node->task->io_uring;
+@@ -190,7 +190,7 @@
+ 			nr++;
+ 		}
+ 	}
+-	mutex_unlock(&ctx->tctx_lock);
++	mutex_unlock(&io_ring_storage(ctx)->tctx_lock);
+ 	io_ring_submit_unlock(ctx, issue_flags);
+ 	if (all)
+ 		return nr;
+--- a/include/linux/uio.h
++++ b/include/linux/uio.h
+@@ -367,8 +367,19 @@
+ 		unsigned long nr_segs, unsigned long fast_segs,
+ 		struct iovec *fast_iov, bool compat);
+ ssize_t import_iovec(int type, const struct iovec __user *uvec,
+-		 unsigned long nr_segs, unsigned int fast_segs,
+-		 struct iovec **iovp, struct iov_iter *i);
++		 unsigned nr_segs, unsigned fast_segs, struct iovec **iovp,
++		 struct iov_iter *i);
++static inline ssize_t import_iovec_checked(int type, const struct iovec __user *uvec,
++					   unsigned long nr_segs, unsigned int fast_segs,
++					   struct iovec **iovp, struct iov_iter *i)
++{
++	if (unlikely(nr_segs > UIO_MAXIOV)) {
++		*iovp = NULL;
++		return -EINVAL;
++	}
++	return import_iovec(type, uvec, nr_segs, fast_segs, iovp, i);
++}
++#define import_iovec(...) import_iovec_checked(__VA_ARGS__)
+ ssize_t __import_iovec(int type, const struct iovec __user *uvec,
+ 		 unsigned long nr_segs, unsigned int fast_segs,
+ 		 struct iovec **iovp, struct iov_iter *i, bool compat);
+--- a/lib/iov_iter.c
++++ b/lib/iov_iter.c
+@@ -1531,8 +1531,9 @@
+  *
+  * Return: Negative error code on error, bytes imported on success
+  */
++#undef import_iovec
+ ssize_t import_iovec(int type, const struct iovec __user *uvec,
+-		 unsigned long nr_segs, unsigned int fast_segs,
++		 unsigned nr_segs, unsigned fast_segs,
+ 		 struct iovec **iovp, struct iov_iter *i)
+ {
+ 	return __import_iovec(type, uvec, nr_segs, fast_segs, iovp, i,

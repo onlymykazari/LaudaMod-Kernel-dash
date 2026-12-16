@@ -1,0 +1,83 @@
+Subject: [PATCH] net: use ACK reuseport state and netns teardown interfaces
+
+Android 15 lacks inet_connection_sock.unhashed_state and exit_batch_rtnl.
+Test the closed group under its existing lock and use ACK's batched exit
+callback with explicit RTNL locking. Keep exported types unchanged.
+
+--- a/drivers/net/wireguard/device.c
++++ b/drivers/net/wireguard/device.c
+@@ -432,17 +432,18 @@
+ 	}
+ }
+ 
+-static void __net_exit wg_netns_exit_batch_rtnl(struct list_head *net_exit_list,
+-						struct list_head *dev_kill_list)
++static void __net_exit wg_netns_exit_batch(struct list_head *net_exit_list)
+ {
+ 	struct net *net;
+ 
++	rtnl_lock();
+ 	list_for_each_entry(net, net_exit_list, exit_list)
+ 		wg_netns_exit_rtnl(net);
++	rtnl_unlock();
+ }
+ 
+ static struct pernet_operations pernet_ops __read_mostly = {
+-	.exit_batch_rtnl = wg_netns_exit_batch_rtnl
++	.exit_batch = wg_netns_exit_batch
+ };
+ 
+ int __init wg_device_init(void)
+--- a/net/core/sock_reuseport.c
++++ b/net/core/sock_reuseport.c
+@@ -188,7 +188,7 @@
+ 	return reuse;
+ }
+ 
+-int reuseport_alloc(struct sock *sk, bool bind_inany)
++static int reuseport_alloc_group(struct sock *sk, bool bind_inany, bool attaching)
+ {
+ 	struct sock_reuseport *reuse;
+ 	int id, ret = 0;
+@@ -205,6 +205,12 @@
+ 					  lockdep_is_held(&reuseport_lock));
+ 	if (reuse) {
+ 		if (reuse->num_closed_socks) {
++			/* Program attachment must not resurrect a closed TCP listener. */
++			if (attaching && sk_is_tcp(sk) &&
++			    reuseport_sock_index(sk, reuse, true) >= 0) {
++				ret = -EINVAL;
++				goto out;
++			}
+ 			/* sk was shutdown()ed before */
+ 			ret = reuseport_resurrect(sk, reuse, NULL, bind_inany);
+ 			goto out;
+@@ -243,6 +249,11 @@
+ 	spin_unlock_bh(&reuseport_lock);
+ 
+ 	return ret;
++}
++
++int reuseport_alloc(struct sock *sk, bool bind_inany)
++{
++	return reuseport_alloc_group(sk, bind_inany, false);
+ }
+ EXPORT_SYMBOL(reuseport_alloc);
+ 
+@@ -706,15 +717,7 @@
+ 		if (!sk->sk_reuseport)
+ 			return -EINVAL;
+ 
+-		/* Do not put a shutdown()ed TCP listener back into the
+-		 * listening section of a reuseport group while it is in
+-		 * TCP_CLOSE: requests can still migrate to it.
+-		 */
+-		if (sk_is_tcp(sk) &&
+-		    inet_csk(sk)->unhashed_state == TCP_LISTEN)
+-			return -EINVAL;
+-
+-		err = reuseport_alloc(sk, false);
++		err = reuseport_alloc_group(sk, false, true);
+ 		if (err)
+ 			return err;
+ 	} else if (!rcu_access_pointer(sk->sk_reuseport_cb)) {

@@ -1,0 +1,15 @@
+Subject: [PATCH] certs: do not count alignment padding as another certificate
+
+Keep the data and size words aligned, but end the certificate payload
+at its actual DER length. Do not change trust sources or signature checks.
+
+--- a/certs/system_certificates.S
++++ b/certs/system_certificates.S
+@@ -10,7 +10,6 @@
+ __cert_list_start:
+ __module_cert_start:
+ 	.incbin "certs/signing_key.x509"
+-	.balign 8 /* hack to pad in case of short serial number */
+ __module_cert_end:
+ 	.incbin "certs/x509_certificate_list"
+ __cert_list_end:

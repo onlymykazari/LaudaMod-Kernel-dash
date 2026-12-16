@@ -1,0 +1,939 @@
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -1318,7 +1318,6 @@
+ 	init_waitqueue_head(&policy->transition_wait);
+ 	INIT_WORK(&policy->update, handle_update);
+ 
+-	policy->cpu = cpu;
+ 	return policy;
+ 
+ err_min_qos_notifier:
+@@ -1387,35 +1386,21 @@
+ 	kfree(policy);
+ }
+ 
+-static int cpufreq_online(unsigned int cpu)
+-{
+-	struct cpufreq_policy *policy;
+-	bool new_policy;
++/* Keep the ACK cpufreq_policy layout used by vendor drivers. */
++static DEFINE_PER_CPU(bool, cpufreq_force_target);
++
++static int cpufreq_policy_online(struct cpufreq_policy *policy,
++				 unsigned int cpu, bool new_policy)
++{
+ 	unsigned long flags;
+ 	unsigned int j;
+ 	int ret;
+ 
+-	pr_debug("%s: bringing CPU%u online\n", __func__, cpu);
+-
+-	/* Check if this CPU already has a policy to manage it */
+-	policy = per_cpu(cpufreq_cpu_data, cpu);
+-	if (policy) {
+-		WARN_ON(!cpumask_test_cpu(cpu, policy->related_cpus));
+-		if (!policy_is_inactive(policy))
+-			return cpufreq_add_policy_cpu(policy, cpu);
+-
+-		/* This is the only online CPU for the policy.  Start over. */
+-		new_policy = false;
+-		down_write(&policy->rwsem);
+-		policy->cpu = cpu;
+-		policy->governor = NULL;
+-	} else {
+-		new_policy = true;
+-		policy = cpufreq_policy_alloc(cpu);
+-		if (!policy)
+-			return -ENOMEM;
+-		down_write(&policy->rwsem);
+-	}
++	down_write(&policy->rwsem);
++
++	policy->cpu = cpu;
++	per_cpu(cpufreq_force_target, cpu) = false;
++	policy->governor = NULL;
+ 
+ 	if (!new_policy && cpufreq_driver->online) {
+ 		/* Recover policy->cpus using related_cpus */
+@@ -1438,7 +1423,7 @@
+ 		if (ret) {
+ 			pr_debug("%s: %d: initialization failed\n", __func__,
+ 				 __LINE__);
+-			goto out_free_policy;
++			goto out_clear_policy;
+ 		}
+ 
+ 		/* Let the per-policy boost flag mirror the cpufreq_driver boost during init */
+@@ -1593,7 +1578,58 @@
+ 		goto out_destroy_policy;
+ 	}
+ 
++out_unlock:
+ 	up_write(&policy->rwsem);
++
++	return ret;
++
++out_destroy_policy:
++	for_each_cpu(j, policy->real_cpus)
++		remove_cpu_dev_symlink(policy, j, get_cpu_device(j));
++
++out_offline_policy:
++	if (cpufreq_driver->offline)
++		cpufreq_driver->offline(policy);
++
++out_exit_policy:
++	if (cpufreq_driver->exit)
++		cpufreq_driver->exit(policy);
++
++out_clear_policy:
++	cpumask_clear(policy->cpus);
++
++	goto out_unlock;
++}
++
++static int cpufreq_online(unsigned int cpu)
++{
++	struct cpufreq_policy *policy;
++	bool new_policy;
++	int ret;
++
++	pr_debug("%s: bringing CPU%u online\n", __func__, cpu);
++
++	/* Check if this CPU already has a policy to manage it */
++	policy = per_cpu(cpufreq_cpu_data, cpu);
++	if (policy) {
++		WARN_ON(!cpumask_test_cpu(cpu, policy->related_cpus));
++		if (!policy_is_inactive(policy))
++			return cpufreq_add_policy_cpu(policy, cpu);
++
++		/* This is the only online CPU for the policy.  Start over. */
++		new_policy = false;
++	} else {
++		new_policy = true;
++		policy = cpufreq_policy_alloc(cpu);
++		if (!policy)
++			return -ENOMEM;
++	}
++
++	ret = cpufreq_policy_online(policy, cpu, new_policy);
++	if (ret) {
++		cpufreq_policy_free(policy);
++		return ret;
++	}
+ 
+ 	kobject_uevent(&policy->kobj, KOBJ_ADD);
+ 
+@@ -1608,25 +1644,6 @@
+ 	pr_debug("initialization complete\n");
+ 
+ 	return 0;
+-
+-out_destroy_policy:
+-	for_each_cpu(j, policy->real_cpus)
+-		remove_cpu_dev_symlink(policy, j, get_cpu_device(j));
+-
+-out_offline_policy:
+-	if (cpufreq_driver->offline)
+-		cpufreq_driver->offline(policy);
+-
+-out_exit_policy:
+-	if (cpufreq_driver->exit)
+-		cpufreq_driver->exit(policy);
+-
+-out_free_policy:
+-	cpumask_clear(policy->cpus);
+-	up_write(&policy->rwsem);
+-
+-	cpufreq_policy_free(policy);
+-	return ret;
+ }
+ 
+ /**
+@@ -2030,6 +2047,8 @@
+ 				cpufreq_driver->name);
+ 		} else if (has_target()) {
+ 			down_write(&policy->rwsem);
++			if (cpufreq_driver->target && !cpufreq_driver->get)
++				per_cpu(cpufreq_force_target, policy->cpu) = true;
+ 			ret = cpufreq_start_governor(policy);
+ 			up_write(&policy->rwsem);
+ 
+@@ -2374,12 +2393,12 @@
+ 		 policy->cpu, target_freq, relation, old_target_freq);
+ 
+ 	/*
+-	 * This might look like a redundant call as we are checking it again
+-	 * after finding index. But it is left intentionally for cases where
+-	 * exactly same freq is called again and so we can save on few function
+-	 * calls.
++	 * Unless invoking the target callback is forced, skip the update if the
++	 * frequency is not really changing.
+ 	 */
+-	if (target_freq == policy->cur &&
++	if (per_cpu(cpufreq_force_target, policy->cpu))
++		per_cpu(cpufreq_force_target, policy->cpu) = false;
++	else if (target_freq == policy->cur &&
+ 	    !(cpufreq_driver->flags & CPUFREQ_NEED_UPDATE_LIMITS))
+ 		return 0;
+ 
+@@ -2405,15 +2424,17 @@
+ 			  unsigned int target_freq,
+ 			  unsigned int relation)
+ {
+-	int ret;
+-
+-	down_write(&policy->rwsem);
+-
+-	ret = __cpufreq_driver_target(policy, target_freq, relation);
+-
+-	up_write(&policy->rwsem);
+-
+-	return ret;
++	guard(cpufreq_policy_write)(policy);
++
++	/*
++	 * The last CPU in the policy may have gone offline after the caller
++	 * obtained it, in which case the policy is inactive and must not be
++	 * used for changing the frequency.
++	 */
++	if (unlikely(policy_is_inactive(policy)))
++		return -EBUSY;
++
++	return __cpufreq_driver_target(policy, target_freq, relation);
+ }
+ EXPORT_SYMBOL_GPL(cpufreq_driver_target);
+ 
+--- a/drivers/ufs/core/ufshcd-priv.h
++++ b/drivers/ufs/core/ufshcd-priv.h
+@@ -331,6 +331,11 @@
+ 					&hba->ee_drv_mask, set, clr);
+ }
+ 
++static inline int ufshcd_rpm_resume_and_get(struct ufs_hba *hba)
++{
++	return pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
++}
++
+ static inline void ufshcd_rpm_get_noresume(struct ufs_hba *hba)
+ {
+ 	pm_runtime_get_noresume(&hba->ufs_device_wlun->sdev_gendev);
+--- a/drivers/virtio/virtio_balloon.c
++++ b/drivers/virtio/virtio_balloon.c
+@@ -481,6 +481,17 @@
+ 	stats_handle_request(vb);
+ }
+ 
++/* Stop queueing of and drain any pending balloon update works. */
++static void virtballoon_stop_updates(struct virtio_balloon *vb)
++{
++	spin_lock_irq(&vb->stop_update_lock);
++	vb->stop_update = true;
++	spin_unlock_irq(&vb->stop_update_lock);
++
++	cancel_work_sync(&vb->update_balloon_size_work);
++	cancel_work_sync(&vb->update_balloon_stats_work);
++}
++
+ static void update_balloon_size_func(struct work_struct *work)
+ {
+ 	struct virtio_balloon *vb;
+@@ -565,6 +576,9 @@
+ 		if (err) {
+ 			dev_warn(&vb->vdev->dev, "%s: add stat_vq failed\n",
+ 				 __func__);
++			virtballoon_stop_updates(vb);
++			virtio_reset_device(vb->vdev);
++			vb->vdev->config->del_vqs(vb->vdev);
+ 			return err;
+ 		}
+ 		virtqueue_kick(vb->stats_vq);
+@@ -1058,6 +1072,8 @@
+ out_remove_sysfs:
+ 	sysfs_remove_group(&vdev->dev.kobj, &virtio_balloon_attribute_group);
+ out_del_vqs:
++	virtballoon_stop_updates(vb);
++	virtio_reset_device(vdev);
+ 	vdev->config->del_vqs(vdev);
+ out_free_vb:
+ 	kfree(vb);
+@@ -1082,26 +1098,35 @@
+ 	vb->vdev->config->del_vqs(vb->vdev);
+ }
+ 
++/*
++ * Stop all asynchronous balloon work. The device must still be alive so that
++ * in-flight requests can drain via the host before it is reset or freed.
++ */
++static void virtballoon_quiesce(struct virtio_balloon *vb)
++{
++	struct virtio_device *vdev = vb->vdev;
++
++	if (virtio_has_feature(vdev, VIRTIO_BALLOON_F_REPORTING))
++		page_reporting_unregister(&vb->pr_dev_info);
++	if (virtio_has_feature(vdev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM))
++		unregister_oom_notifier(&vb->oom_nb);
++	if (virtio_has_feature(vdev, VIRTIO_BALLOON_F_FREE_PAGE_HINT))
++		virtio_balloon_unregister_shrinker(vb);
++
++	virtballoon_stop_updates(vb);
++
++	if (virtio_has_feature(vdev, VIRTIO_BALLOON_F_FREE_PAGE_HINT))
++		cancel_work_sync(&vb->report_free_page_work);
++}
++
+ static void virtballoon_remove(struct virtio_device *vdev)
+ {
+ 	struct virtio_balloon *vb = vdev->priv;
+ 
+-	if (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_REPORTING))
+-		page_reporting_unregister(&vb->pr_dev_info);
+-	if (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM))
+-		unregister_oom_notifier(&vb->oom_nb);
+-	if (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_FREE_PAGE_HINT))
+-		virtio_balloon_unregister_shrinker(vb);
+-	spin_lock_irq(&vb->stop_update_lock);
+-	vb->stop_update = true;
+-	spin_unlock_irq(&vb->stop_update_lock);
+-	cancel_work_sync(&vb->update_balloon_size_work);
+-	cancel_work_sync(&vb->update_balloon_stats_work);
+-
+-	if (virtio_has_feature(vdev, VIRTIO_BALLOON_F_FREE_PAGE_HINT)) {
+-		cancel_work_sync(&vb->report_free_page_work);
++	virtballoon_quiesce(vb);
++
++	if (virtio_has_feature(vdev, VIRTIO_BALLOON_F_FREE_PAGE_HINT))
+ 		destroy_workqueue(vb->balloon_wq);
+-	}
+ 
+ 	sysfs_remove_group(&vdev->dev.kobj, &virtio_balloon_attribute_group);
+ 
+--- a/include/asm-generic/tlb.h
++++ b/include/asm-generic/tlb.h
+@@ -73,9 +73,9 @@
+  *  - __tlb_remove_folio_pages()
+  *
+  *    __tlb_remove_page_size() is the basic primitive that queues a page for
+- *    freeing. __tlb_remove_page() assumes PAGE_SIZE. Both will return a
+- *    boolean indicating if the queue is (now) full and a call to
+- *    tlb_flush_mmu() is required.
++ *    freeing. __tlb_remove_page() assumes PAGE_SIZE. Both return true when
++ *    a call to tlb_flush_mmu() is required, either because the queue is
++ *    full or a folio is near its refcount limit.
+  *
+  *    tlb_remove_page() and tlb_remove_page_size() imply the call to
+  *    tlb_flush_mmu() when required and has no return value.
+@@ -272,23 +272,19 @@
+ bool __tlb_remove_folio_pages(struct mmu_gather *tlb, struct page *page,
+ 		unsigned int nr_pages, bool delay_rmap);
+ 
+-#ifdef CONFIG_SMP
+ /*
+  * This both sets 'delayed_rmap', and returns true. It would be an inline
+  * function, except we define it before the 'struct mmu_gather'.
+  */
+ #define tlb_delay_rmap(tlb) (((tlb)->delayed_rmap = 1), true)
+ extern void tlb_flush_rmaps(struct mmu_gather *tlb, struct vm_area_struct *vma);
+-#endif
+ 
+ #endif
+ 
+ /*
+  * We have a no-op version of the rmap removal that doesn't
+  * delay anything. That is used on S390, which flushes remote
+- * TLBs synchronously, and on UP, which doesn't have any
+- * remote TLBs to flush and is not preemptible due to this
+- * all happening under the page table lock.
++ * TLBs synchronously.
+  */
+ #ifndef tlb_delay_rmap
+ #define tlb_delay_rmap(tlb) (false)
+--- a/include/linux/cpufreq.h
++++ b/include/linux/cpufreq.h
+@@ -8,6 +8,7 @@
+ #ifndef _LINUX_CPUFREQ_H
+ #define _LINUX_CPUFREQ_H
+ 
++#include <linux/cleanup.h>
+ #include <linux/clk.h>
+ #include <linux/cpu.h>
+ #include <linux/cpumask.h>
+@@ -169,6 +170,12 @@
+ 	struct notifier_block nb_min;
+ 	struct notifier_block nb_max;
+ };
++
++DEFINE_GUARD(cpufreq_policy_write, struct cpufreq_policy *,
++	     down_write(&_T->rwsem), up_write(&_T->rwsem))
++
++DEFINE_GUARD(cpufreq_policy_read, struct cpufreq_policy *,
++	     down_read(&_T->rwsem), up_read(&_T->rwsem))
+ 
+ /*
+  * Used for passing new cpufreq policy data to the cpufreq driver's ->verify()
+--- a/include/linux/kernfs.h
++++ b/include/linux/kernfs.h
+@@ -272,7 +272,7 @@
+ 
+ 	size_t			atomic_write_len;
+ 	bool			mmapped:1;
+-	bool			released:1;
++	bool			released;
+ 	const struct vm_operations_struct *vm_ops;
+ 
+ 	ANDROID_KABI_RESERVE(1);
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -445,6 +445,8 @@
+ 	HCI_SCO_FLOWCTL,
+ #endif
+ 
++	HCI_LE_SCAN_RESTARTING,
++
+ 	__HCI_NUM_FLAGS,
+ };
+ 
+--- a/io_uring/cancel.c
++++ b/io_uring/cancel.c
+@@ -176,7 +176,9 @@
+ 	} while (1);
+ 
+ 	/* slow path, try all io-wq's */
++	__set_current_state(TASK_RUNNING);
+ 	io_ring_submit_lock(ctx, issue_flags);
++	mutex_lock(&ctx->tctx_lock);
+ 	ret = -ENOENT;
+ 	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
+ 		struct io_uring_task *tctx = node->task->io_uring;
+@@ -188,6 +190,7 @@
+ 			nr++;
+ 		}
+ 	}
++	mutex_unlock(&ctx->tctx_lock);
+ 	io_ring_submit_unlock(ctx, issue_flags);
+ 	if (all)
+ 		return nr;
+--- a/kernel/bpf/core.c
++++ b/kernel/bpf/core.c
+@@ -2351,23 +2351,33 @@
+ static bool __bpf_prog_map_compatible(struct bpf_map *map,
+ 				      const struct bpf_prog *fp)
+ {
++	struct bpf_array_aux *array_aux = NULL;
++	enum bpf_attach_type attach_type = fp->expected_attach_type;
+ 	enum bpf_prog_type prog_type = resolve_prog_type(fp);
+ 	bool ret;
+ 
+ 	if (fp->kprobe_override)
+ 		return false;
++
++	if (fp->type == BPF_PROG_TYPE_EXT)
++		attach_type = fp->aux->saved_dst_attach_type;
++	if (map->map_type == BPF_MAP_TYPE_PROG_ARRAY)
++		array_aux = container_of(map, struct bpf_array, map)->aux;
+ 
+ 	spin_lock(&map->owner.lock);
+ 	if (!map->owner.type) {
+ 		/* There's no owner yet where we could check for
+ 		 * compatibility.
+ 		 */
++		if (array_aux)
++			array_aux->expected_attach_type = attach_type;
+ 		map->owner.type  = prog_type;
+ 		map->owner.jited = fp->jited;
+ 		map->owner.xdp_has_frags = fp->aux->xdp_has_frags;
+ 		ret = true;
+ 	} else {
+-		ret = map->owner.type  == prog_type &&
++		ret = (!array_aux || array_aux->expected_attach_type == attach_type) &&
++		      map->owner.type == prog_type &&
+ 		      map->owner.jited == fp->jited &&
+ 		      map->owner.xdp_has_frags == fp->aux->xdp_has_frags;
+ 	}
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -17563,6 +17563,11 @@
+ 			verbose(env, "invalid module BTF object FD specified.\n");
+ 			return -EINVAL;
+ 		}
++		if (!btf_is_kernel(btf)) {
++			verbose(env, "BTF fd for ksym is not a kernel BTF\n");
++			err = -EINVAL;
++			goto err_put;
++		}
+ 	} else {
+ 		if (!btf_vmlinux) {
+ 			verbose(env, "kernel is missing BTF, make sure CONFIG_DEBUG_INFO_BTF=y is specified in Kconfig.\n");
+@@ -17611,6 +17616,13 @@
+ 				break;
+ 			}
+ 		}
++	}
++
++	if (!percpu && !env->allow_ptr_leaks) {
++		verbose(env, "access to '%s' is allowed only to CAP_PERFMON and CAP_SYS_ADMIN\n",
++			sym_name);
++		err = -EPERM;
++		goto err_put;
+ 	}
+ 
+ 	type = t->type;
+@@ -19314,6 +19326,7 @@
+ 			 * the program array.
+ 			 */
+ 			prog->cb_access = 1;
++			prog->call_get_func_ip = 1;
+ 			if (!allow_tail_call_in_subprogs(env))
+ 				prog->aux->stack_depth = MAX_BPF_STACK;
+ 			prog->aux->max_pkt_offset = MAX_PACKET_OFF;
+@@ -20128,6 +20141,7 @@
+ 	}
+ 	if (tgt_prog) {
+ 		struct bpf_prog_aux *aux = tgt_prog->aux;
++		enum bpf_cgroup_storage_type stype;
+ 
+ 		if (bpf_prog_is_dev_bound(prog->aux) &&
+ 		    !bpf_prog_dev_bound_match(prog, tgt_prog)) {
+@@ -20156,6 +20170,16 @@
+ 					"Extension programs should be JITed\n");
+ 				return -EINVAL;
+ 			}
++			/* bpf_get_local_storage() returns the storage of the target */
++			for (stype = 0; stype < MAX_BPF_CGROUP_STORAGE_TYPE; stype++) {
++				struct bpf_map *storage = prog->aux->cgroup_storage[stype];
++
++				if (storage && storage != aux->cgroup_storage[stype]) {
++					bpf_log(log,
++						"Extension program has another cgroup storage than original\n");
++					return -EINVAL;
++				}
++			}
+ 			/*
+ 			 * How much of the buffer of the tracepoint is used
+ 			 * is checked for the program that is attached to it.
+@@ -20178,12 +20202,14 @@
+ 			bpf_log(log, "Cannot recursively attach\n");
+ 			return -EINVAL;
+ 		}
+-		if (tgt_prog->type == BPF_PROG_TYPE_TRACING &&
+-		    prog_extension &&
+-		    (tgt_prog->expected_attach_type == BPF_TRACE_FENTRY ||
+-		     tgt_prog->expected_attach_type == BPF_TRACE_FEXIT)) {
+-			/* Program extensions can extend all program types
+-			 * except fentry/fexit. The reason is the following.
++		if (prog_extension &&
++		    (tgt_prog->type == BPF_PROG_TYPE_TRACING ||
++		     tgt_prog->type == BPF_PROG_TYPE_LSM ||
++		     tgt_prog->type == BPF_PROG_TYPE_STRUCT_OPS)) {
++			/*
++			 * These types are checked against the BTF of their hook,
++			 * and an extension has the BTF of its target instead.
++			 * There is one more reason for fentry/fexit.
+ 			 * The fentry/fexit programs are used for performance
+ 			 * analysis, stats and can be attached to any program
+ 			 * type except themselves. When extension program is
+@@ -20197,7 +20223,7 @@
+ 			 * reasonable stack size. Hence extending fentry is not
+ 			 * allowed.
+ 			 */
+-			bpf_log(log, "Cannot extend fentry/fexit\n");
++			bpf_log(log, "Cannot extend tracing, LSM and struct_ops programs\n");
+ 			return -EINVAL;
+ 		}
+ 	} else {
+@@ -20488,10 +20514,13 @@
+ 		prog->aux->saved_dst_attach_type = tgt_prog->expected_attach_type;
+ 	}
+ 
+-	if (prog->expected_attach_type == BPF_TRACE_RAW_TP) {
++	/* An extension has expected_attach_type of its target, it can be any value */
++	if (prog->type != BPF_PROG_TYPE_EXT &&
++	    prog->expected_attach_type == BPF_TRACE_RAW_TP) {
+ 		prog->aux->attach_btf_trace = true;
+ 		return 0;
+-	} else if (prog->expected_attach_type == BPF_TRACE_ITER) {
++	} else if (prog->type != BPF_PROG_TYPE_EXT &&
++		   prog->expected_attach_type == BPF_TRACE_ITER) {
+ 		if (!bpf_iter_prog_supported(prog))
+ 			return -EINVAL;
+ 		return 0;
+--- a/kernel/cgroup/cpuset.c
++++ b/kernel/cgroup/cpuset.c
+@@ -3312,12 +3312,21 @@
+ 	same_cs = (cs == task_cs(current));
+ 	rcu_read_unlock();
+ 	if (same_cs) {
++		unsigned int seq;
++
+ 		if (cs == &top_cpuset)
+ 			return;
+ 		trace_android_rvh_cpuset_fork(task, &inherit_cpus);
+ 		if (!inherit_cpus)
+ 			set_cpus_allowed_ptr(task, current->cpus_ptr);
+-		task->mems_allowed = current->mems_allowed;
++		/*
++		 * A cpuset.mems update can update current->mems_allowed
++		 * concurrently, so retry it again if it really happens.
++		 */
++		do {
++			seq = read_mems_allowed_begin();
++			task->mems_allowed = current->mems_allowed;
++		} while (read_mems_allowed_retry(seq));
+ 		return;
+ 	}
+ 
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -429,7 +429,7 @@
+ 		if (!dl_task(p) || READ_ONCE(p->__state) == TASK_DEAD) {
+ 			struct dl_bw *dl_b = dl_bw_of(task_cpu(p));
+ 
+-			if (READ_ONCE(p->__state) == TASK_DEAD)
++			if (dl_task(p) && READ_ONCE(p->__state) == TASK_DEAD)
+ 				sub_rq_bw(&p->dl, &rq->dl);
+ 			raw_spin_lock(&dl_b->lock);
+ 			__dl_sub(dl_b, p->dl.dl_bw, dl_bw_cpus(task_cpu(p)));
+--- a/mm/khugepaged.c
++++ b/mm/khugepaged.c
+@@ -1517,6 +1517,12 @@
+ 
+ 	if (folio_order(folio) != HPAGE_PMD_ORDER) {
+ 		result = SCAN_PAGE_COMPOUND;
++		goto drop_folio;
++	}
++
++	/* Leave any uninitialized folios to the page fault path. */
++	if (!folio_test_uptodate(folio)) {
++		result = SCAN_FAIL;
+ 		goto drop_folio;
+ 	}
+ 
+--- a/mm/mmu_gather.c
++++ b/mm/mmu_gather.c
+@@ -48,7 +48,6 @@
+ 	return true;
+ }
+ 
+-#ifdef CONFIG_SMP
+ static void tlb_flush_rmap_batch(struct mmu_gather_batch *batch, struct vm_area_struct *vma)
+ {
+ 	struct encoded_page **pages = batch->encoded_pages;
+@@ -90,7 +89,6 @@
+ 		tlb_flush_rmap_batch(tlb->active, vma);
+ 	tlb->delayed_rmap = 0;
+ }
+-#endif
+ 
+ /*
+  * We might end up freeing a lot of pages. Reschedule on a regular
+@@ -189,6 +187,10 @@
+ 		batch->encoded_pages[batch->nr++] = encode_page(page, flags);
+ 		batch->encoded_pages[batch->nr++] = encode_nr_pages(nr_pages);
+ 	}
++	/* ACK stores a page and, optionally, a separate count. */
++	if (unlikely((unsigned int)page_count(page) >= FOLIO_REF_COUNT_FLUSH_LIMIT))
++		return true;
++
+ 	/*
+ 	 * Make sure that we can always add another "page" + "nr_pages",
+ 	 * requiring two entries instead of only a single one.
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -946,21 +946,26 @@
+ 	if (atomic_read(&ctx->mmap_changing))
+ 		goto out_unlock;
+ 
++	/*
++	 * Validate every spanned VMA before changing any of them, so an
++	 * invalid range is rejected without changing part of it.
++	 */
+ 	err = -ENOENT;
+ 	for_each_vma_range(vmi, dst_vma, end) {
+-
+-		if (!userfaultfd_wp(dst_vma)) {
+-			err = -ENOENT;
+-			break;
+-		}
++		if (!userfaultfd_wp(dst_vma))
++			goto out_unlock;
+ 
+ 		if (is_vm_hugetlb_page(dst_vma)) {
+-			err = -EINVAL;
+ 			page_mask = vma_kernel_pagesize(dst_vma) - 1;
+-			if ((start & page_mask) || (len & page_mask))
+-				break;
+-		}
+-
++			if ((start & page_mask) || (len & page_mask)) {
++				err = -EINVAL;
++				goto out_unlock;
++			}
++		}
++	}
++
++	vma_iter_set(&vmi, start);
++	for_each_vma_range(vmi, dst_vma, end) {
+ 		_start = max(dst_vma->vm_start, start);
+ 		_end = min(dst_vma->vm_end, end);
+ 
+--- a/net/bluetooth/mgmt.c
++++ b/net/bluetooth/mgmt.c
+@@ -4008,22 +4008,34 @@
+ static int adv_expire_sync(struct hci_dev *hdev, u32 flags)
+ {
+ 	struct adv_info *adv_instance;
++	u8 instance;
++
++	hci_dev_lock(hdev);
+ 
+ 	adv_instance = hci_find_adv_instance(hdev, hdev->cur_adv_instance);
+ 	if (!adv_instance)
+-		return 0;
++		goto unlock;
+ 
+ 	/* stop if current instance doesn't need to be changed */
+ 	if (!(adv_instance->flags & flags))
+-		return 0;
++		goto unlock;
+ 
+ 	cancel_adv_timeout(hdev);
+ 
+ 	adv_instance = hci_get_next_instance(hdev, adv_instance->instance);
+ 	if (!adv_instance)
+-		return 0;
+-
+-	hci_schedule_adv_instance_sync(hdev, adv_instance->instance, true);
++		goto unlock;
++
++	instance = adv_instance->instance;
++
++	hci_dev_unlock(hdev);
++
++	hci_schedule_adv_instance_sync(hdev, instance, true);
++
++	return 0;
++
++unlock:
++	hci_dev_unlock(hdev);
+ 
+ 	return 0;
+ }
+@@ -6378,12 +6390,29 @@
+ 
+ 	bt_dev_dbg(hdev, "err %d", err);
+ 
++	hci_dev_lock(hdev);
++
++	/* Change the state before replying, so that a client acting on the
++	 * reply sees it, and only while the discovery is still stopping, as
++	 * Inquiry Cancel may already have stopped it and a new Start Discovery
++	 * may have followed. Go back to DISCOVERY_FINDING when stopping failed
++	 * while the inquiry or the active LE scan of the discovery is still
++	 * running, so that it can be stopped again.
++	 */
++	if (hdev->discovery.state == DISCOVERY_STOPPING) {
++		if (err && (test_bit(HCI_INQUIRY, &hdev->flags) ||
++			    (hci_dev_test_flag(hdev, HCI_LE_SCAN) &&
++			     hdev->le_scan_type == LE_SCAN_ACTIVE)))
++			hci_discovery_set_state(hdev, DISCOVERY_FINDING);
++		else
++			hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
++	}
++
++	hci_dev_unlock(hdev);
++
+ 	mgmt_cmd_complete(cmd->sk, cmd->index, cmd->opcode, mgmt_status(err),
+ 			  cmd->param, 1);
+ 	mgmt_pending_remove(cmd);
+-
+-	if (!err)
+-		hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
+ }
+ 
+ static int stop_discovery_sync(struct hci_dev *hdev, void *data)
+@@ -6630,12 +6659,15 @@
+ 
+ 	instance = hdev->cur_adv_instance;
+ 	if (!instance) {
++		hci_dev_lock(hdev);
+ 		adv_instance = list_first_entry_or_null(&hdev->adv_instances,
+ 							struct adv_info, list);
+-		if (!adv_instance)
++		if (adv_instance)
++			instance = adv_instance->instance;
++		hci_dev_unlock(hdev);
++
++		if (!instance)
+ 			return;
+-
+-		instance = adv_instance->instance;
+ 	}
+ 
+ 	err = hci_schedule_adv_instance_sync(hdev, instance, true);
+@@ -10061,16 +10093,25 @@
+ {
+ 	struct mgmt_pending_cmd *cmd;
+ 	struct mgmt_mode *cp;
+-
+-	cmd = pending_find(MGMT_OP_SET_POWERED, hdev);
+-	if (!cmd)
+-		return false;
+-
+-	cp = cmd->param;
+-	if (!cp->val)
+-		return true;
+-
+-	return false;
++	bool powering_down = false;
++
++	/* Android guards the pending list with hdev->lock. */
++	hci_dev_lock(hdev);
++
++	list_for_each_entry(cmd, &hdev->mgmt_pending, list) {
++		if (hci_sock_get_channel(cmd->sk) != HCI_CHANNEL_CONTROL ||
++		    cmd->opcode != MGMT_OP_SET_POWERED)
++			continue;
++
++		/* cmd can only be freed after it is unlinked under the lock */
++		cp = cmd->param;
++		powering_down = !cp->val;
++		break;
++	}
++
++	hci_dev_unlock(hdev);
++
++	return powering_down;
+ }
+ 
+ void mgmt_device_disconnected(struct hci_dev *hdev, bdaddr_t *bdaddr,
+--- a/net/netfilter/xt_IDLETIMER.c
++++ b/net/netfilter/xt_IDLETIMER.c
+@@ -28,6 +28,7 @@
+ #include <linux/kobject.h>
+ #include <linux/workqueue.h>
+ #include <linux/sysfs.h>
++#include <net/net_namespace.h>
+ #include <linux/suspend.h>
+ #include <net/sock.h>
+ #include <net/inet_sock.h>
+@@ -561,6 +562,9 @@
+ 
+ 	pr_debug("checkentry targinfo%s\n", info->label);
+ 
++	if (!net_eq(par->net, &init_net))
++		return -EOPNOTSUPP;
++
+ 	ret = idletimer_tg_helper(info);
+ 	if(ret < 0)
+ 	{
+@@ -600,6 +604,9 @@
+ 	int ret;
+ 
+ 	pr_debug("checkentry targinfo%s\n", info->label);
++
++	if (!net_eq(par->net, &init_net))
++		return -EOPNOTSUPP;
+ 
+ 	ret = idletimer_tg_helper((struct idletimer_tg_info *)info);
+ 	if(ret < 0)
+--- a/net/xfrm/xfrm_state.c
++++ b/net/xfrm/xfrm_state.c
+@@ -2666,7 +2666,7 @@
+ 				return -EOPNOTSUPP;
+ 			}
+ 
+-			err = xtr->xlate_user_policy_sockptr(&data, optlen);
++			err = xtr->xlate_user_policy_sockptr(&data, &optlen);
+ 			xfrm_put_translator(xtr);
+ 			if (err) {
+ 				kfree(data);
+--- a/tools/testing/radix-tree/maple.c
++++ b/tools/testing/radix-tree/maple.c
+@@ -14,6 +14,7 @@
+ #include "test.h"
+ #include <stdlib.h>
+ #include <time.h>
++#include <assert.h>
+ #include "linux/init.h"
+ 
+ #define module_init(x)
+@@ -21,6 +22,39 @@
+ #define MODULE_AUTHOR(x)
+ #define MODULE_LICENSE(x)
+ #define dump_stack()	assert(0)
++
++/* Make WARN() fatal */
++#undef WARN
++#undef WARN_ON
++#undef WARN_ONCE
++#undef WARN_ON_ONCE
++#define WARN(condition, format...) ({				\
++	int __ret_warn_on = !!(condition);			\
++	if (unlikely(__ret_warn_on)) {				\
++		__WARN_printf(format);				\
++		assert(0);					\
++	}							\
++	unlikely(__ret_warn_on);				\
++})
++#define WARN_ON(condition)					\
++	WARN(condition, "assertion failed at %s:%d\n", __FILE__, __LINE__)
++#define WARN_ONCE(condition, format...)	WARN(condition, format)
++#define WARN_ON_ONCE(condition)		WARN_ON(condition)
++
++/* Once state for the debug macros */
++#ifndef __ONCE_LITE_IF
++#define __ONCE_LITE_IF(condition)				\
++	({							\
++		static bool __already_done;			\
++		bool __ret_once = false;			\
++								\
++		if ((condition) && !__already_done) {		\
++			__already_done = true;			\
++			__ret_once = true;			\
++		}						\
++		__ret_once;					\
++	})
++#endif
+ 
+ #include "../../../lib/maple_tree.c"
+ #include "../../../lib/test_maple_tree.c"
+@@ -36297,21 +36331,26 @@
+ 	check_nomem(&tree);
+ }
+ 
+-void maple_tree_tests(void)
++int maple_tree_tests(void)
+ {
++	int ret;
++
+ #if !defined(BENCH)
+ 	farmer_tests();
+ #endif
+-	maple_tree_seed();
++	ret = maple_tree_seed();
+ 	maple_tree_harvest();
++	return ret;
+ }
+ 
+ int __weak main(void)
+ {
++	int ret;
++
+ 	maple_tree_init();
+-	maple_tree_tests();
++	ret = maple_tree_tests();
+ 	rcu_barrier();
+ 	if (nr_allocated)
+ 		printf("nr_allocated = %d\n", nr_allocated);
+-	return 0;
++	return ret ? EXIT_FAILURE : EXIT_SUCCESS;
+ }
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -1564,6 +1564,7 @@
+ 	struct bpf_map *map;
+ 	struct mutex poke_mutex;
+ 	struct work_struct work;
++	enum bpf_attach_type expected_attach_type;
+ };
+ 
+ struct bpf_link {

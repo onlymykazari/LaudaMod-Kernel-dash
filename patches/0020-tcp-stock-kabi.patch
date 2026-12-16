@@ -1,0 +1,69 @@
+Subject: [PATCH] tcp: preserve dash TCP and TCPv6 socket offsets
+
+A 20-bit IPv6 flow label fits in the trailing padding of tcp_request_sock
+when stored in host order. Keep the receive accounting field in ACK's
+reserved slot. Assert the measured dash sizes at build time.
+
+--- a/include/linux/tcp.h
++++ b/include/linux/tcp.h
+@@ -167,7 +167,7 @@
+ 						  */
+ 	u8				syn_tos;
+ #if IS_ENABLED(CONFIG_IPV6)
+-	__be32				syn_flowlabel;
++	u32				syn_flowlabel:20; /* host order */
+ #endif
+ };
+ 
+@@ -411,7 +411,6 @@
+ 
+ /* Receiver side RTT estimation */
+ 	u32 rcv_rtt_last_tsecr;
+-	u32 rcv_collapse_credit; /* memory queued since last collapse */
+ 	struct {
+ 		u32	rtt_us;
+ 		u32	seq;
+@@ -467,7 +466,7 @@
+ 	struct saved_syn *saved_syn;
+ 
+ 	ANDROID_OEM_DATA(1);
+-	ANDROID_KABI_RESERVE(1);
++	ANDROID_KABI_USE(1, u32 rcv_collapse_credit);
+ };
+ 
+ enum tsq_enum {
+--- a/net/ipv6/tcp_ipv6.c
++++ b/net/ipv6/tcp_ipv6.c
+@@ -545,7 +545,7 @@
+ 
+ 		fl6->daddr = ireq->ir_v6_rmt_addr;
+ 		if (np->repflow)
+-			fl6->flowlabel = tcp_rsk(req)->syn_flowlabel;
++			fl6->flowlabel = htonl((u32)tcp_rsk(req)->syn_flowlabel);
+ 
+ 		tclass = READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_reflect_tos) ?
+ 				(tcp_rsk(req)->syn_tos & ~INET_ECN_MASK) |
+@@ -777,7 +777,7 @@
+ 
+ 	ireq->ir_v6_rmt_addr = ipv6_hdr(skb)->saddr;
+ 	ireq->ir_v6_loc_addr = ipv6_hdr(skb)->daddr;
+-	tcp_rsk(req)->syn_flowlabel = ip6_flowlabel(ipv6_hdr(skb));
++	tcp_rsk(req)->syn_flowlabel = ntohl(ip6_flowlabel(ipv6_hdr(skb)));
+ 
+ 	/* So that link locals have meaning */
+ 	if ((!sk_listener->sk_bound_dev_if || l3_slave) &&
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -4639,6 +4639,12 @@
+ 	sysctl_tcp_mem[2] = sysctl_tcp_mem[0] * 2;	/* 9.37 % */
+ }
+ 
++/* Measured on dash arm64, 4 KiB pages, Android 15 KMI 8. */
++static_assert(sizeof(struct tcp_request_sock) == 320);
++static_assert(offsetof(struct tcp_request_sock, syn_tos) == 316);
++static_assert(sizeof(struct tcp_sock) == 2384);
++static_assert(offsetof(struct tcp_sock, rcv_collapse_credit) == 2376);
++
+ void __init tcp_init(void)
+ {
+ 	int max_rshare, max_wshare, cnt;

@@ -1,0 +1,313 @@
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -2172,9 +2172,6 @@
+ 	const struct iw_handler_def *wireless_handlers;
+ 	struct iw_public_data	*wireless_data;
+ 	const struct ethtool_ops *ethtool_ops;
+-#ifdef CONFIG_NET_L3_MASTER_DEV
+-	const struct l3mdev_ops	*l3mdev_ops;
+-#endif
+ #if IS_ENABLED(CONFIG_IPV6)
+ 	const struct ndisc_ops *ndisc_ops;
+ #endif
+@@ -2445,7 +2442,11 @@
+ 
+ 	struct devlink_port	*devlink_port;
+ 
++#ifdef CONFIG_NET_L3_MASTER_DEV
++	ANDROID_KABI_USE(1, const struct l3mdev_ops *l3mdev_ops);
++#else
+ 	ANDROID_KABI_RESERVE(1);
++#endif
+ 	ANDROID_KABI_RESERVE(2);
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -966,9 +966,6 @@
+ 	__u8			ndisc_nodetype:2;
+ #endif
+ 
+-#if IS_ENABLED(CONFIG_IP_VS)
+-	__u8			ipvs_property:1;
+-#endif
+ #if IS_ENABLED(CONFIG_NETFILTER_XT_TARGET_TRACE) || IS_ENABLED(CONFIG_NF_TABLES)
+ 	__u8			nf_trace:1;
+ #endif
+@@ -1047,7 +1044,12 @@
+ 	u64			kcov_handle;
+ #endif
+ 
++#if IS_ENABLED(CONFIG_IP_VS)
++	/* Keep nf_trace and the other existing skb flags at their GKI offsets. */
++	ANDROID_KABI_USE(1, __u8 ipvs_property);
++#else
+ 	ANDROID_KABI_RESERVE(1);
++#endif
+ 	ANDROID_KABI_RESERVE(2);
+ 
+ 	); /* end headers group */
+--- a/include/net/ip_vs.h
++++ b/include/net/ip_vs.h
+@@ -38,10 +38,7 @@
+ #define IP_VS_DEST_CF_AVAILABLE	0x0001		/* server is available */
+ 
+ /* Generic access of ipvs struct */
+-static inline struct netns_ipvs *net_ipvs(struct net* net)
+-{
+-	return net->ipvs;
+-}
++struct netns_ipvs *net_ipvs(struct net *net);
+ 
+ /* Connections' size value needed by ip_vs_ctl.c */
+ extern int ip_vs_conn_tab_size;
+--- a/include/net/net_namespace.h
++++ b/include/net/net_namespace.h
+@@ -29,7 +29,6 @@
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ #include <net/netns/flow_table.h>
+ #endif
+-#include <net/netns/nftables.h>
+ #include <net/netns/xfrm.h>
+ #include <net/netns/mpls.h>
+ #include <net/netns/can.h>
+@@ -146,9 +145,6 @@
+ #if defined(CONFIG_NF_CONNTRACK) || defined(CONFIG_NF_CONNTRACK_MODULE)
+ 	struct netns_ct		ct;
+ #endif
+-#if defined(CONFIG_NF_TABLES) || defined(CONFIG_NF_TABLES_MODULE)
+-	struct netns_nftables	nft;
+-#endif
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ 	struct netns_ft ft;
+ #endif
+@@ -168,9 +164,6 @@
+ 
+ 	u64			net_cookie; /* written once */
+ 
+-#if IS_ENABLED(CONFIG_IP_VS)
+-	struct netns_ipvs	*ipvs;
+-#endif
+ #if IS_ENABLED(CONFIG_MPLS)
+ 	struct netns_mpls	mpls;
+ #endif
+--- a/include/net/netfilter/nf_tables.h
++++ b/include/net/netfilter/nf_tables.h
+@@ -1510,6 +1510,29 @@
+ 
+ #if IS_ENABLED(CONFIG_NF_TABLES)
+ 
++/* Use the existing per-net allocation, keeping struct net stable. */
++struct nftables_pernet {
++	struct list_head	tables;
++	struct list_head	commit_list;
++	struct list_head	binding_list;
++	struct list_head	module_list;
++	struct list_head	notify_list;
++	struct mutex		commit_mutex;
++	u64			table_handle;
++	u64			tstamp;
++	unsigned int		base_seq;
++	unsigned int		gc_seq;
++	u8			validate_state;
++	u8			gencursor;
++};
++
++extern unsigned int nf_tables_net_id;
++
++static inline struct nftables_pernet *nft_pernet(const struct net *net)
++{
++	return net_generic(net, nf_tables_net_id);
++}
++
+ /*
+  * The gencursor defines two generations, the currently active and the
+  * next one. Objects contain a bitmask of 2 bits specifying the generations
+@@ -1524,7 +1547,7 @@
+  */
+ static inline unsigned int nft_gencursor_next(const struct net *net)
+ {
+-	return net->nft.gencursor + 1 == 1 ? 1 : 0;
++	return nft_pernet(net)->gencursor + 1 == 1 ? 1 : 0;
+ }
+ 
+ static inline u8 nft_genmask_next(const struct net *net)
+@@ -1535,7 +1558,7 @@
+ static inline u8 nft_genmask_cur(const struct net *net)
+ {
+ 	/* Use READ_ONCE() to prevent refetching the value for atomicity */
+-	return 1 << READ_ONCE(net->nft.gencursor);
++	return 1 << READ_ONCE(nft_pernet(net)->gencursor);
+ }
+ 
+ #define NFT_GENMASK_ANY		((1 << 0) | (1 << 1))
+@@ -1806,26 +1829,6 @@
+ static inline int nft_request_module(struct net *net, const char *fmt, ...) { return -ENOENT; }
+ #endif
+ 
+-struct nftables_pernet {
+-	struct list_head	tables;
+-	struct list_head	commit_list;
+-	struct list_head	binding_list;
+-	struct list_head	module_list;
+-	struct list_head	notify_list;
+-	struct mutex		commit_mutex;
+-	u64			table_handle;
+-	u64			tstamp;
+-	unsigned int		gc_seq;
+-	u8			validate_state;
+-};
+-
+-extern unsigned int nf_tables_net_id;
+-
+-static inline struct nftables_pernet *nft_pernet(const struct net *net)
+-{
+-	return net_generic(net, nf_tables_net_id);
+-}
+-
+ static inline u64 nft_net_tstamp(const struct net *net)
+ {
+ 	return nft_pernet(net)->tstamp;
+--- a/include/net/netns/ipv4.h
++++ b/include/net/netns/ipv4.h
+@@ -104,9 +104,6 @@
+ 	/* Shall we try to damage output packets if routing dev changes? */
+ 	u8 sysctl_ip_dynaddr;
+ 	u8 sysctl_ip_early_demux;
+-#ifdef CONFIG_NET_L3_MASTER_DEV
+-	u8 sysctl_raw_l3mdev_accept;
+-#endif
+ 	u8 sysctl_tcp_early_demux;
+ 	u8 sysctl_udp_early_demux;
+ 
+@@ -114,9 +111,6 @@
+ 
+ 	u8 sysctl_fwmark_reflect;
+ 	u8 sysctl_tcp_fwmark_accept;
+-#ifdef CONFIG_NET_L3_MASTER_DEV
+-	u8 sysctl_tcp_l3mdev_accept;
+-#endif
+ 	u8 sysctl_tcp_mtu_probing;
+ 	int sysctl_tcp_mtu_probe_floor;
+ 	int sysctl_tcp_base_mss;
+@@ -198,9 +192,6 @@
+ 	u8 sysctl_fib_notify_on_flag_change;
+ 	u8 sysctl_tcp_syn_linear_timeouts;
+ 
+-#ifdef CONFIG_NET_L3_MASTER_DEV
+-	u8 sysctl_udp_l3mdev_accept;
+-#endif
+ 
+ 	u8 sysctl_igmp_llm_reports;
+ 	int sysctl_igmp_max_memberships;
+@@ -241,6 +232,14 @@
+ 	atomic_t	rt_genid;
+ 	siphash_key_t	ip_id_key;
+ 
++#ifdef CONFIG_NET_L3_MASTER_DEV
++	ANDROID_KABI_USE(1, struct {
++		u8 sysctl_raw_l3mdev_accept;
++		u8 sysctl_tcp_l3mdev_accept;
++		u8 sysctl_udp_l3mdev_accept;
++	});
++#else
+ 	ANDROID_KABI_RESERVE(1);
+-};
+-#endif
++#endif
++};
++#endif
+--- a/net/netfilter/ipvs/ip_vs_core.c
++++ b/net/netfilter/ipvs/ip_vs_core.c
+@@ -80,6 +80,13 @@
+ #endif
+ 
+ static unsigned int ip_vs_net_id __read_mostly;
++
++/* The pernet core owns allocation and lifetime. Do not grow struct net. */
++struct netns_ipvs *net_ipvs(struct net *net)
++{
++	return net_generic(net, ip_vs_net_id);
++}
++EXPORT_SYMBOL_GPL(net_ipvs);
+ /* netns cnt used for uniqueness */
+ static atomic_t ipvs_netns_cnt = ATOMIC_INIT(0);
+ 
+@@ -2310,7 +2317,6 @@
+ 	/* Counters used for creating unique names */
+ 	ipvs->gen = atomic_read(&ipvs_netns_cnt);
+ 	atomic_inc(&ipvs_netns_cnt);
+-	net->ipvs = ipvs;
+ 
+ 	if (ip_vs_estimator_net_init(ipvs) < 0)
+ 		goto estimator_fail;
+@@ -2346,7 +2352,6 @@
+ protocol_fail:
+ 	ip_vs_estimator_net_cleanup(ipvs);
+ estimator_fail:
+-	net->ipvs = NULL;
+ 	return -ENOMEM;
+ }
+ 
+@@ -2364,7 +2369,6 @@
+ 		ip_vs_protocol_net_cleanup(ipvs);
+ 		ip_vs_estimator_net_cleanup(ipvs);
+ 		IP_VS_DBG(2, "ipvs netns %d released\n", ipvs->gen);
+-		net->ipvs = NULL;
+ 	}
+ }
+ 
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -27,6 +27,7 @@
+ #define NFT_SET_MAX_ANONLEN 16
+ 
+ unsigned int nf_tables_net_id __read_mostly;
++EXPORT_SYMBOL_GPL(nf_tables_net_id);
+ 
+ static LIST_HEAD(nf_tables_expressions);
+ static LIST_HEAD(nf_tables_objects);
+@@ -920,7 +921,7 @@
+ 
+ static unsigned int nft_base_seq(const struct net *net)
+ {
+-	return READ_ONCE(net->nft.base_seq);
++	return READ_ONCE(nft_pernet(net)->base_seq);
+ }
+ 
+ static const struct nla_policy nft_table_policy[NFTA_TABLE_MAX + 1] = {
+@@ -10213,12 +10214,12 @@
+ 	while (++base_seq == 0)
+ 		;
+ 
+-	WRITE_ONCE(net->nft.base_seq, base_seq);
++	WRITE_ONCE(nft_pernet(net)->base_seq, base_seq);
+ 
+ 	gc_seq = nft_gc_seq_begin(nft_net);
+ 
+ 	/* step 3. Start new generation, rules_gen_X now in use. */
+-	net->nft.gencursor = nft_gencursor_next(net);
++	nft_pernet(net)->gencursor = nft_gencursor_next(net);
+ 
+ 	list_for_each_entry_safe(trans, next, &nft_net->commit_list, list) {
+ 		nf_tables_commit_audit_collect(&adl, trans->ctx.table,
+@@ -11373,7 +11374,7 @@
+ 	INIT_LIST_HEAD(&nft_net->module_list);
+ 	INIT_LIST_HEAD(&nft_net->notify_list);
+ 	mutex_init(&nft_net->commit_mutex);
+-	net->nft.base_seq = 1;
++	nft_pernet(net)->base_seq = 1;
+ 	nft_net->gc_seq = 0;
+ 	nft_net->validate_state = NFT_VALIDATE_SKIP;
+ 
+--- a/net/netfilter/nf_tables_core.c
++++ b/net/netfilter/nf_tables_core.c
+@@ -259,7 +259,7 @@
+ 	struct nft_regs regs = {};
+ 	unsigned int stackptr = 0;
+ 	struct nft_jumpstack jumpstack[NFT_JUMP_STACK_SIZE];
+-	bool genbit = READ_ONCE(net->nft.gencursor);
++	bool genbit = READ_ONCE(nft_pernet(net)->gencursor);
+ 	struct nft_rule_blob *blob;
+ 	struct nft_traceinfo info;
+ 

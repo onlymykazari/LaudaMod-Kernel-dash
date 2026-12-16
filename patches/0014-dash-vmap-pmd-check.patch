@@ -1,0 +1,68 @@
+Subject: [PATCH] arm64: validate dash vmap PMD pointers before the first load
+
+The 39-bit 4K kernel faulted on a PMD load in the small page path during
+module allocation. Reject a PMD outside mapped RAM before dereferencing
+it, including the corresponding error unwind. Do not edit page tables
+to fabricate a replacement. Report the module and allocation on failure.
+This is containment and diagnostics, not a diagnosis of the writer.
+
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -167,6 +167,19 @@
+ 	}
+ }
+ 
++/* Both the mapping path and its unwind must validate the same pointer. */
++static bool vmap_pmd_valid(pmd_t *pmd)
++{
++#if defined(CONFIG_ARM64) && CONFIG_PGTABLE_LEVELS == 3 && PAGE_SHIFT == 12
++	if (unlikely(!virt_addr_valid(pmd))) {
++		pr_err_ratelimited("vmalloc: invalid PMD backing for pid %d\n",
++				   task_pid_nr(current));
++		return false;
++	}
++#endif
++	return true;
++}
++
+ static int vmap_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
+ 			phys_addr_t phys_addr, pgprot_t prot,
+ 			unsigned int max_page_shift, pgtbl_mod_mask *mask)
+@@ -175,7 +188,7 @@
+ 	unsigned long next;
+ 
+ 	pmd = pmd_alloc_track(&init_mm, pud, addr, mask);
+-	if (!pmd)
++	if (!pmd || !vmap_pmd_valid(pmd))
+ 		return -ENOMEM;
+ 	do {
+ 		next = pmd_addr_end(addr, end);
+@@ -379,6 +392,8 @@
+ 	int cleared;
+ 
+ 	pmd = pmd_offset(pud, addr);
++	if (!vmap_pmd_valid(pmd))
++		return;
+ 	do {
+ 		next = pmd_addr_end(addr, end);
+ 
+@@ -542,7 +557,7 @@
+ 	unsigned long next;
+ 
+ 	pmd = pmd_alloc_track(&init_mm, pud, addr, mask);
+-	if (!pmd)
++	if (!pmd || !vmap_pmd_valid(pmd))
+ 		return -ENOMEM;
+ 	do {
+ 		next = pmd_addr_end(addr, end);
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -2499,6 +2499,8 @@
+ 		 */
+ 		kmemleak_not_leak(ptr);
+ 		if (!ptr) {
++			pr_err("%s: module allocation failed (type=%d bytes=%u pid=%d)\n",
++			       mod->name, type, mod->mem[type].size, task_pid_nr(current));
+ 			t = type;
+ 			goto out_enomem;
+ 		}
