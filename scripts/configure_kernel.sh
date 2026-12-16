@@ -76,7 +76,12 @@ KSU_VERSION="$(( 30000 + KSU_COMMIT_COUNT + 996 ))"
 KSU_VERSION_FULL="v${KSU_LATEST_TAG}-${KSU_SHORT_SHA}@${SUKISU_BRANCH}"
 echo "  Computed SukiSU version: $KSU_VERSION [$KSU_VERSION_FULL]"
 
-cp -R "$KSU_CLONE/kernel" "$COMMON/drivers/kernelsu"
+# Dereference symlinks (-L): kernel/include/uapi is a symlink to top-level ../../uapi
+cp -RL "$KSU_CLONE/kernel" "$COMMON/drivers/kernelsu"
+test -s "$COMMON/drivers/kernelsu/include/uapi/app_profile.h" || {
+  echo "Error: drivers/kernelsu/include/uapi/app_profile.h missing after copy" >&2
+  exit 1
+}
 
 # Pin computed version in Kbuild so hermetic Kleaf build does not invoke network curl or git
 python3 - "$COMMON/drivers/kernelsu/Kbuild" "$KSU_VERSION" "$KSU_VERSION_FULL" <<'PY'
