@@ -46,8 +46,32 @@ if [ -n "$AK3_DIR" ]; then
   cp -R "$AK3_DIR" "$STAGE"
 else
   command -v git >/dev/null 2>&1 || { echo "Error: git required to clone osm0sis/AnyKernel3" >&2; exit 1; }
-  echo "== Cloning osm0sis/AnyKernel3 (shallow) =="
-  git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$STAGE"
+  echo "== Cloning osm0sis/AnyKernel3 (master + arm64-tools overlay) =="
+  git clone --depth=1 --branch master https://github.com/osm0sis/AnyKernel3.git "$STAGE"
+  # dash (MT6991) is a 64-bit-only SoC (no AArch32 EL0); replace 32-bit tools/* with arm64-tools!
+  ARM64_TOOLS="$WORK/ak3_arm64_tools"
+  git clone --depth=1 --branch arm64-tools https://github.com/osm0sis/AnyKernel3.git "$ARM64_TOOLS"
+  rm -rf "$ARM64_TOOLS/.git"
+  cp -f "$ARM64_TOOLS/"* "$STAGE/tools/"
+  chmod 755 "$STAGE/tools/"*
+fi
+
+# Verify zip structure & 64-bit ARM64 tool binaries
+[ -f "$STAGE/META-INF/com/google/android/update-binary" ] || { echo "Error: missing update-binary" >&2; exit 1; }
+[ -f "$STAGE/tools/ak3-core.sh" ] || { echo "Error: missing tools/ak3-core.sh" >&2; exit 1; }
+if [ -f "$STAGE/tools/magiskboot" ] && command -v file >/dev/null 2>&1; then
+  for bin in magiskboot busybox; do
+    [ -f "$STAGE/tools/$bin" ] || continue
+    binfo="$(file -b "$STAGE/tools/$bin")"
+    echo "== tools/$bin: $binfo =="
+    case "$binfo" in
+      *"64-bit"*aarch64*|*"64-bit"*ARM*) ;;
+      *)
+        echo "Error: tools/$bin is NOT 64-bit ARM64 (dash/MT6991 cannot execute 32-bit ARM binaries)!" >&2
+        exit 1
+        ;;
+    esac
+  done
 fi
 
 # Clean template leftovers that should not be shipped
