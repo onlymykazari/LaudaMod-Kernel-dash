@@ -1,0 +1,172 @@
+name: Build dash AnyKernel3 GKI Kernel (SukiSU-Nova)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'AOSP kernel manifest branch (must match android15-6.6 KMI)'
+        required: true
+        default: 'common-android15-6.6'
+        type: string
+      sukisu_repo:
+        description: 'SukiSU-Nova git repository URL'
+        required: true
+        default: 'https://github.com/SukiSU-Nova/SukiSU-Nova.git'
+        type: string
+      sukisu_branch:
+        description: 'SukiSU-Nova branch / tag to build'
+        required: true
+        default: 'main'
+        type: string
+      lto_mode:
+        description: 'Kleaf LTO mode (none matches CN/EEA stock and is fastest on CI)'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - thin
+          - default
+      enable_kpm:
+        description: 'Enable CONFIG_KPM=y (experimental)'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Version label stamped into zip name & AnyKernel3 banner (e.g. r1)'
+        required: true
+        default: 'r1'
+        type: string
+      publish_release:
+        description: 'Also publish AnyKernel3 zip as a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-gki-ak3:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          echo "Disk space before cleanup:"
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          echo "Disk space after cleanup:"
+          df -h /
+
+      - name: Install build dependencies and repo tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            libssl-dev lz4 python3 rsync unzip zip
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+          git config --global user.name "LaudaMod Kernel CI"
+          git config --global user.email "ci@laudamod.local"
+          git config --global color.ui false
+
+      - name: Sync AOSP GKI kernel source (${{ inputs.kernel_branch }})
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel_ws"
+          cd "$RUNNER_TEMP/kernel_ws"
+          repo init \
+            -u https://android.googlesource.com/kernel/manifest \
+            -b "${{ inputs.kernel_branch }}" \
+            --depth=1
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --force-sync
+          echo "Disk space after repo sync:"
+          df -h /
+
+      - name: Configure kernel (SukiSU-Nova + dash LaudaMod GKI flags)
+        env:
+          SUKISU_REPO: ${{ inputs.sukisu_repo }}
+          SUKISU_BRANCH: ${{ inputs.sukisu_branch }}
+          ENABLE_KPM: ${{ inputs.enable_kpm }}
+        run: |
+          SCRIPT_DIR="$( [ -d kernel_ak3/scripts ] && echo kernel_ak3/scripts || echo scripts )"
+          bash "$SCRIPT_DIR/configure_kernel.sh" "$RUNNER_TEMP/kernel_ws"
+
+      - name: Build GKI aarch64 kernel with Kleaf (Bazel)
+        run: |
+          cd "$RUNNER_TEMP/kernel_ws"
+          OUT_DIST="$RUNNER_TEMP/kernel_dist"
+          mkdir -p "$OUT_DIST"
+          tools/bazel run \
+            --lto="${{ inputs.lto_mode }}" \
+            //common:kernel_aarch64_dist -- \
+            --destdir="$OUT_DIST"
+          ls -lh "$OUT_DIST"
+
+      - name: Select and verify built kernel image
+        id: verify
+        run: |
+          SCRIPT_DIR="$( [ -d kernel_ak3/scripts ] && echo kernel_ak3/scripts || echo scripts )"
+          OUT_DIST="$RUNNER_TEMP/kernel_dist"
+          if [ -f "$OUT_DIST/Image.lz4" ]; then
+            KIMG="$OUT_DIST/Image.lz4"
+          elif [ -f "$OUT_DIST/Image" ]; then
+            KIMG="$OUT_DIST/Image"
+          else
+            echo "Error: neither Image.lz4 nor Image found in $OUT_DIST" >&2
+            ls -la "$OUT_DIST"
+            exit 1
+          fi
+          bash "$SCRIPT_DIR/verify_image.sh" "$KIMG" --report "$RUNNER_TEMP/build_report.txt"
+          KVER="$(grep -oE '6\.6\.[0-9]+-android15-[0-9]+' "$RUNNER_TEMP/build_report.txt" | head -n1 || echo 'android15-6.6')"
+          echo "kimg=$KIMG" >> "$GITHUB_OUTPUT"
+          echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+
+      - name: Package AnyKernel3 zip for dash
+        id: pack
+        run: |
+          SCRIPT_DIR="$( [ -d kernel_ak3/scripts ] && echo kernel_ak3/scripts || echo scripts )"
+          KVER="${{ steps.verify.outputs.kver }}"
+          TAG="${{ inputs.release_tag }}"
+          STAMP="$(date +%Y%m%d)"
+          ZIP_NAME="LaudaMod-GKI-dash-${KVER}-SukiSU-${TAG}-${STAMP}-AK3.zip"
+          OUT_ZIP="$RUNNER_TEMP/release/$ZIP_NAME"
+          bash "$SCRIPT_DIR/pack_ak3.sh" \
+            --image "${{ steps.verify.outputs.kimg }}" \
+            --out "$OUT_ZIP" \
+            --version "SukiSU-Nova ${KVER} ${TAG}"
+          cp "$RUNNER_TEMP/build_report.txt" "$RUNNER_TEMP/release/"
+          cp "${{ steps.verify.outputs.kimg }}" "$RUNNER_TEMP/release/"
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          echo "out_zip=$OUT_ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dash-ak3-${{ steps.verify.outputs.kver }}-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/release/
+          retention-days: 30
+
+      - name: Publish GitHub Release (optional)
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REL_TAG="kernel-${{ steps.verify.outputs.kver }}-${{ inputs.release_tag }}-$(date +%Y%m%d)"
+          gh release create "$REL_TAG" \
+            "${{ steps.pack.outputs.out_zip }}" \
+            "${{ steps.pack.outputs.out_zip }}.sha256" \
+            "$RUNNER_TEMP/release/build_report.txt" \
+            --title "LaudaMod GKI Kernel (${{ steps.verify.outputs.kver }} / SukiSU-Nova / ${{ inputs.release_tag }})" \
+            --notes-file "$RUNNER_TEMP/release/build_report.txt"
