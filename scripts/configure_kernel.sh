@@ -146,11 +146,30 @@ open(p, "w", encoding="utf-8").write(txt)
 PY
 fi
 
-echo "== 4/4 Relaxing Kleaf release-only gates in common/BUILD.bazel =="
-rm -f "$COMMON"/android/abi_gki_protected_exports_* || true
+echo "== 4/4 Relaxing Kleaf release-only gates (check_defconfig & protected_exports) =="
+# Empty (rather than delete) protected_exports files so Bazel targets referencing them still resolve
+for f in "$COMMON"/android/abi_gki_protected_exports_*; do
+  [ -f "$f" ] && : > "$f"
+done
 
-if [ -f "$COMMON/BUILD.bazel" ]; then
-  python3 - "$COMMON/BUILD.bazel" <<'PY'
+# Disable check_defconfig in build.config.gki* (Kleaf runs POST_DEFCONFIG_CMDS=check_defconfig)
+for cfg in "$COMMON"/build.config.gki*; do
+  [ -f "$cfg" ] || continue
+  python3 - "$cfg" <<'PY'
+import re, sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+new = re.sub(r'\bcheck_defconfig\b', 'true', txt)
+if new != txt:
+    open(p, "w", encoding="utf-8").write(new)
+    print(f"  Neutralized check_defconfig in {p}")
+PY
+done
+
+# Also neutralize check_defconfig inside Kleaf/build_utils if invoked via Bazel rule
+for bzl in "$COMMON/BUILD.bazel" "$WS/build/kernel/kleaf/common_kernels.bzl" "$WS/build/kernel/kleaf/impl/common_kernels.bzl"; do
+  [ -f "$bzl" ] || continue
+  python3 - "$bzl" <<'PY'
 import re, sys
 path = sys.argv[1]
 txt = open(path, "r", encoding="utf-8").read()
@@ -159,9 +178,19 @@ txt = re.sub(r'check_defconfig\s*=\s*"[^"]+"', 'check_defconfig = "disabled"', t
 txt = re.sub(r'^\s*protected_exports_list\s*=.*,\s*$', '', txt, flags=re.M)
 if txt != orig:
     open(path, "w", encoding="utf-8").write(txt)
-    print("  Patched common/BUILD.bazel (check_defconfig=disabled, removed protected_exports_list)")
-else:
-    print("  common/BUILD.bazel had no matching check_defconfig/protected_exports_list lines (OK)")
+    print(f"  Patched {path} (check_defconfig=disabled)")
+PY
+done
+
+if [ -f "$WS/build/kernel/build_utils.sh" ]; then
+  python3 - "$WS/build/kernel/build_utils.sh" <<'PY'
+import re, sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+new = re.sub(r'(function\s+check_defconfig\s*\(\)\s*\{)', r'\1\n  return 0', txt)
+if new != txt:
+    open(p, "w", encoding="utf-8").write(new)
+    print(f"  Neutralized check_defconfig() in {p}")
 PY
 fi
 
