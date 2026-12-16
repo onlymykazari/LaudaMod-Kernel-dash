@@ -166,7 +166,7 @@ if new != txt:
 PY
 done
 
-# Also neutralize check_defconfig inside Kleaf/build_utils if invoked via Bazel rule
+# Also neutralize check_defconfig inside Kleaf .bzl / BUILD.bazel (do NOT strip function params!)
 for bzl in "$COMMON/BUILD.bazel" "$WS/build/kernel/kleaf/common_kernels.bzl" "$WS/build/kernel/kleaf/impl/common_kernels.bzl"; do
   [ -f "$bzl" ] || continue
   python3 - "$bzl" <<'PY'
@@ -175,7 +175,6 @@ path = sys.argv[1]
 txt = open(path, "r", encoding="utf-8").read()
 orig = txt
 txt = re.sub(r'check_defconfig\s*=\s*"[^"]+"', 'check_defconfig = "disabled"', txt)
-txt = re.sub(r'^\s*protected_exports_list\s*=.*,\s*$', '', txt, flags=re.M)
 if txt != orig:
     open(path, "w", encoding="utf-8").write(txt)
     print(f"  Patched {path} (check_defconfig=disabled)")
