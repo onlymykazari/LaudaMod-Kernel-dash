@@ -81,7 +81,7 @@ def main():
             for sym, exp, got in mismatched[:25]:
                 lines.append(f"    CRC DIFF: {sym} expected={exp} got={got}")
 
-    # Verify key sentinel symbols explicitly
+    # Verify key sentinel symbols explicitly (some like hci_register_dev live in bluetooth.ko -> all_syms)
     sentinels = {
         "module_layout": "0x4e276f37",
         "bpf_prog_put": "0x8c096744",
@@ -89,7 +89,7 @@ def main():
         "__alloc_skb": "0xb9f2c53a",
     }
     for sym, exp in sentinels.items():
-        got = vmlinux.get(sym, "<missing>")
+        got = all_syms.get(sym, "<missing>")
         ok = got == exp
         lines.append(f"  sentinel {sym}: {got} ({'OK' if ok else 'FAIL expected ' + exp})")
         if not ok:

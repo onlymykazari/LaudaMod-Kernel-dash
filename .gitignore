@@ -2,3 +2,5 @@
 *.zip
 *.sha256
 Image*
+__pycache__/
+*.pyc
