@@ -23,14 +23,20 @@ on:
         required: false
         default: false
         type: boolean
-      publish_release:
-        description: 'Also publish AnyKernel3 zip as a GitHub Release tagged with kernel_version'
-        required: false
-        default: false
-        type: boolean
+      release_mode:
+        description: 'GitHub Release mode (draft recommended for Immutable Releases: review & publish in 1 click)'
+        required: true
+        default: 'draft'
+        type: choice
+        options:
+          - draft
+          - publish
+          - none
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-gki-ak3:
@@ -70,8 +76,10 @@ jobs:
           bash "$SCRIPT_DIR/verify_image.sh" "$OUT_DIR/Image.lz4" --report "$RUNNER_TEMP/build_report.txt"
           LINUX_VER="$(grep -oE '6\.6\.[0-9]+' "$RUNNER_TEMP/build_report.txt" | head -n1 || echo '6.6.165')"
           KREL="$(tr -d '\r\n' < "$OUT_DIR/kernel.release")"
+          KSU_FULL="$(tr -d '\r\n' < "$OUT_DIR/ksu.version_full" 2>/dev/null || echo 'SukiSU-Nova')"
           echo "linux_ver=$LINUX_VER" >> "$GITHUB_OUTPUT"
           echo "krel=$KREL" >> "$GITHUB_OUTPUT"
+          echo "ksu_full=$KSU_FULL" >> "$GITHUB_OUTPUT"
 
       - name: Package AnyKernel3 zip for dash
         id: pack
@@ -94,10 +102,19 @@ jobs:
           echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
           echo "out_zip=$OUT_ZIP" >> "$GITHUB_OUTPUT"
 
+      - name: Generate build provenance attestation (Sigstore / OIDC)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ steps.pack.outputs.out_zip }}
+            ${{ runner.temp }}/release/Image.lz4
+
       - name: Write GitHub Actions Summary
         run: |
           {
             echo "## LaudaMod Kernel ${{ inputs.kernel_version }} (\`${{ steps.verify.outputs.krel }}\`)"
+            echo "- SukiSU-Nova: \`${{ steps.verify.outputs.ksu_full }}\`"
+            echo "- Attestation: signed via \`actions/attest-build-provenance\` (verify with \`gh attestation verify ${{ steps.pack.outputs.zip_name }} --owner ${{ github.repository_owner }}\`)"
             echo '```'
             cat "$RUNNER_TEMP/release/build_report.txt"
             echo ""
@@ -112,17 +129,68 @@ jobs:
           path: ${{ runner.temp }}/release/
           retention-days: 30
 
-      - name: Publish GitHub Release (optional)
-        if: inputs.publish_release
+      - name: Create GitHub Release (Draft or Published)
+        if: inputs.release_mode != 'none'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VER="${{ inputs.kernel_version }}"
           LINUX_VER="${{ steps.verify.outputs.linux_ver }}"
+          KREL="${{ steps.verify.outputs.krel }}"
+          KSU_FULL="${{ steps.verify.outputs.ksu_full }}"
+          ZIP_NAME="${{ steps.pack.outputs.zip_name }}"
+          SHA_LINE="$(cat "${{ steps.pack.outputs.out_zip }}.sha256")"
+          NOTES="$RUNNER_TEMP/release_notes.md"
+
+          cat > "$NOTES" <<EOF
+          ## LaudaMod Kernel ${VER} for Redmi Turbo 5 Max / POCO X8 Pro Max (\`dash\`)
+
+          - **内核版本**：\`${KREL}\`（Android 15 GKI · ARM64 · 4 KiB 页 · KMI Gen 8，AOSP Clang 18 \`r510928\`）
+          - **内置 Root**：**SukiSU-Nova**（\`${KSU_FULL}\`，纯内置 GKI 模式，无需修补 \`init_boot\`，ROM 升级不掉 Root）
+          - **容器支持**：原生 **Droidspaces-OSS** GKI 支持（\`SYSVIPC\` via \`ANDROID_KABI_RESERVE(6,7,8)\`、\`POSIX_MQUEUE\`、\`IPC_NS\`、\`PID_NS\`、\`USER_NS\`、\`DEVTMPFS\`、\`MACVLAN\`、\`NAT66\`、UFW/Fail2Ban；按 GKI 规范关闭 \`CFS_BANDWIDTH\` 与 \`CGROUP_PIDS\`）
+          - **AnyKernel3 工具链**：64 位 \`osm0sis/AnyKernel3\` \`arm64-tools\`，支持 KernelFlasher / TWRP / YARP 直刷
+
+          ### 自动化构建溯源与校验
+          本 Release 附件由 GitHub Actions 云端从公开源码直接构建并签发 **Build Provenance Attestation**，下载后可独立验证：
+          \`\`\`bash
+          gh attestation verify ${ZIP_NAME} --owner ${{ github.repository_owner }}
+          \`\`\`
+
+          \`\`\`
+          ${SHA_LINE}
+          \`\`\`
+
+          <details>
+          <summary>构建核验与 3,725 符号 KMI CRC 报告</summary>
+
+          \`\`\`
+          $(cat "$RUNNER_TEMP/release/build_report.txt")
+
+          $(cat "$RUNNER_TEMP/release/kmi_report.txt")
+          \`\`\`
+          </details>
+
+          ### 适用范围与刷入
+          - **支持机型**：Redmi Turbo 5 Max (\`dash\`) / POCO X8 Pro Max (\`dash_eea\` / \`dash_global\`)，已解锁 Bootloader / 补丁 LK，底包内核 KMI 为 \`android15-6.6\` 第 8 代（\`6.6.*-android15-8-*\`）。
+          - **刷前务必备份当前 \`boot\` 分区**；刷入后若曾使用 SukiSU LKM 模式，可确认 GKI Root 正常后再还原原版 \`init_boot\`。
+
+          > 上游致谢（GPL-2.0）：[Hhz0823/t5max-kernel-drivers](https://github.com/Hhz0823/t5max-kernel-drivers) · [SukiSU-Nova](https://github.com/SukiSU-Nova/SukiSU-Nova) · [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) · [osm0sis/AnyKernel3](https://github.com/osm0sis/AnyKernel3)
+          EOF
+
+          # Strip leading indentation introduced by heredoc
+          sed -i 's/^          //' "$NOTES"
+
+          EXTRA_ARGS=()
+          if [ "${{ inputs.release_mode }}" = "draft" ]; then
+            EXTRA_ARGS+=(--draft)
+          fi
+
           gh release create "$VER" \
+            "${EXTRA_ARGS[@]}" \
+            --target "${{ github.sha }}" \
+            --title "LaudaMod Kernel ${VER} (Linux ${LINUX_VER} / SukiSU-Nova / Droidspaces / dash)" \
+            --notes-file "$NOTES" \
             "${{ steps.pack.outputs.out_zip }}" \
             "${{ steps.pack.outputs.out_zip }}.sha256" \
             "$RUNNER_TEMP/release/build_report.txt" \
-            "$RUNNER_TEMP/release/kmi_report.txt" \
-            --title "LaudaMod Kernel ${VER} (Linux ${LINUX_VER} / SukiSU-Nova / dash)" \
-            --notes-file "$RUNNER_TEMP/release/kmi_report.txt"
+            "$RUNNER_TEMP/release/kmi_report.txt"
