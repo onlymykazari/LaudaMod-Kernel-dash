@@ -10,6 +10,7 @@
 >   - `dash` 原厂模块 3,725 符号 CRC 基准表（`configs/dash-stock-kmi.tsv`）、1,390 GKI 导出基准表（`configs/dash-gki-exports.tsv`）及 `t5max_dash_6.6.fragment` 基础配置与 Direct-Make（AOSP Clang `r510928`）构建思路
 > - **[SukiSU-Nova/SukiSU-Nova](https://github.com/SukiSU-Nova/SukiSU-Nova)**（GPL-2.0）：提供内置 GKI 模式内核级 Root 与 `preinit` 运行时支持
 > - **[osm0sis/AnyKernel3](https://github.com/osm0sis/AnyKernel3)**（GPL-3.0，含 `master` 与 `arm64-tools` 分支）：提供面向 Boot Header v4 A/B GKI 机型的免解包 `super` 纯 `boot` 刷写框架与 64 位 `aarch64` 工具链
+> - **[ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS)**（`nullptr-t-oss` 贡献的 SYSVIPC KABI 补丁与 GKI 容器配置指南）：提供面向 GKI 6.6 的 `task_struct` KABI 预留槽补丁（`0025-droidspaces-sysvipc-kabi.patch`）与原生 Linux 容器运行所需内核配置
 > - **[Android Common Kernel (`android15-6.6-lts`)](https://android.googlesource.com/kernel/common)** & **[Linux 6.6.165](https://www.kernel.org/)**：上游 GKI 6.6 内核源码与稳定版安全更新
 
 ---
@@ -20,6 +21,7 @@
 2. **适配 LaudaMod Hybrid 单包直刷**：保留 `CONFIG_MODULE_SIG=y`（维持 `struct module` 布局 `module_layout=0x4e276f37`），关闭 `CONFIG_MODULE_SIG_PROTECT` / `CONFIG_MODULE_SIG_FORCE`，使 `super.img` 中预烘焙的 78 个国行签名 `system_dlkm` 模块直接加载不报 `EPERM`，无需额外重打包 `super.img`。
 3. **64 位 AnyKernel3 自动打包**：打包脚本强制叠加 `osm0sis/AnyKernel3` 的 `arm64-tools` 分支（MT6991 为纯 64 位处理器，无法执行 32 位 `magiskboot`/`busybox`），并校验 LZ4 Legacy 魔数（`02 21 4c 18`，MTK LK 必需）。
 4. **全量 CRC 强门控**：CI 每次构建自动运行 `scripts/verify_kmi.py` 与 `scripts/verify_image.sh`，强制核对 **3,725 个原厂模块引用符号 + 1,390 个 GKI 导出符号的精确 CRC**（0 容错）。
+5. **原生 Droidspaces-OSS 容器支持（r3+）**：通过 `0025-droidspaces-sysvipc-kabi.patch` 在不破坏 GKI KMI 的前提下开启 `SYSVIPC`、`POSIX_MQUEUE`、`IPC_NS`、`PID_NS`、`DEVTMPFS`（不自动接管宿主机 `/dev`）、`MACVLAN`、`NAT66` 及 UFW/Fail2Ban 防火墙支持（按 GKI 规范保持 `CFS_BANDWIDTH` 与 `CGROUP_PIDS` 关闭）。
 
 ---
 

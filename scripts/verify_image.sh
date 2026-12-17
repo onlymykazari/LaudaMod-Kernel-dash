@@ -90,7 +90,9 @@ for item in must_off:
     if bad:
         errors.append(f"must be disabled: {item}")
 
-for opt in ["CONFIG_KPM=y", "CONFIG_KSU_SUSFS=y", "CONFIG_CFI_CLANG=y", "CONFIG_LTO_NONE=y", "CONFIG_LTO_CLANG_THIN=y"]:
+for opt in ["CONFIG_KPM=y", "CONFIG_KSU_SUSFS=y", "CONFIG_CFI_CLANG=y", "CONFIG_LTO_NONE=y", "CONFIG_LTO_CLANG_THIN=y",
+            "CONFIG_SYSVIPC=y", "CONFIG_POSIX_MQUEUE=y", "CONFIG_IPC_NS=y", "CONFIG_PID_NS=y",
+            "CONFIG_DEVTMPFS=y", "CONFIG_USER_NS=y", "CONFIG_IP6_NF_NAT=y", "CONFIG_MACVLAN=y"]:
     if opt in cfg:
         log(f"  feature: {opt}")
 

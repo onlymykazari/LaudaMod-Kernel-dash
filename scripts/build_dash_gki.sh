@@ -106,7 +106,8 @@ prepare_source() {
     0006-icc-disable-writable-debugfs-test.patch \
     0013-dash-network-kabi.patch \
     0014-dash-vmap-pmd-check.patch \
-    0003-mm-khugepaged-default-never-dash.patch
+    0003-mm-khugepaged-default-never-dash.patch \
+    0025-droidspaces-sysvipc-kabi.patch
   do
     log "  applying $p"
     git apply "$ROOT_DIR/patches/$p"
@@ -211,12 +212,14 @@ build_and_verify() {
 
   make "${make_args[@]}" olddefconfig
 
-  # Assert critical KMI & LaudaMod Hybrid flags before compiling
+  # Assert critical KMI, LaudaMod Hybrid & Droidspaces-OSS flags before compiling
   for opt in CONFIG_CFI_CLANG CONFIG_MODVERSIONS CONFIG_LTO_NONE CONFIG_ARM64_4K_PAGES \
-             CONFIG_MODULE_SIG CONFIG_KSU CONFIG_KPROBES CONFIG_EXT4_FS CONFIG_IKCONFIG; do
+             CONFIG_MODULE_SIG CONFIG_KSU CONFIG_KPROBES CONFIG_EXT4_FS CONFIG_IKCONFIG \
+             CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE CONFIG_IPC_NS CONFIG_PID_NS CONFIG_DEVTMPFS; do
     grep -qx "${opt}=y" "$KBUILD_OUT/.config" || die "Required config ${opt}=y lost!"
   done
-  for off in CONFIG_MODULE_SIG_PROTECT CONFIG_MODULE_SIG_FORCE; do
+  for off in CONFIG_MODULE_SIG_PROTECT CONFIG_MODULE_SIG_FORCE CONFIG_DEVTMPFS_MOUNT \
+             CONFIG_CFS_BANDWIDTH CONFIG_CGROUP_PIDS CONFIG_BRIDGE_NETFILTER; do
     ! grep -qx "${off}=y" "$KBUILD_OUT/.config" || die "Forbidden config ${off}=y enabled!"
   done
 
