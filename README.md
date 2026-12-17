@@ -21,7 +21,20 @@
 2. **适配 LaudaMod Hybrid 单包直刷**：保留 `CONFIG_MODULE_SIG=y`（维持 `struct module` 布局 `module_layout=0x4e276f37`），关闭 `CONFIG_MODULE_SIG_PROTECT` / `CONFIG_MODULE_SIG_FORCE`，使 `super.img` 中预烘焙的 78 个国行签名 `system_dlkm` 模块直接加载不报 `EPERM`，无需额外重打包 `super.img`。
 3. **64 位 AnyKernel3 自动打包**：打包脚本强制叠加 `osm0sis/AnyKernel3` 的 `arm64-tools` 分支（MT6991 为纯 64 位处理器，无法执行 32 位 `magiskboot`/`busybox`），并校验 LZ4 Legacy 魔数（`02 21 4c 18`，MTK LK 必需）。
 4. **全量 CRC 强门控**：CI 每次构建自动运行 `scripts/verify_kmi.py` 与 `scripts/verify_image.sh`，强制核对 **3,725 个原厂模块引用符号 + 1,390 个 GKI 导出符号的精确 CRC**（0 容错）。
-5. **原生 Droidspaces-OSS 容器支持（r3+）**：通过 `0025-droidspaces-sysvipc-kabi.patch` 在不破坏 GKI KMI 的前提下开启 `SYSVIPC`、`POSIX_MQUEUE`、`IPC_NS`、`PID_NS`、`DEVTMPFS`（不自动接管宿主机 `/dev`）、`MACVLAN`、`NAT66` 及 UFW/Fail2Ban 防火墙支持（按 GKI 规范保持 `CFS_BANDWIDTH` 与 `CGROUP_PIDS` 关闭）。
+5. **原生 Droidspaces-OSS 容器支持（`v1.1.0+`）**：通过 `0025-droidspaces-sysvipc-kabi.patch` 在不破坏 GKI KMI 的前提下开启 `SYSVIPC`、`POSIX_MQUEUE`、`IPC_NS`、`PID_NS`、`DEVTMPFS`（不自动接管宿主机 `/dev`）、`MACVLAN`、`NAT66` 及 UFW/Fail2Ban 防火墙支持（按 GKI 规范保持 `CFS_BANDWIDTH` 与 `CGROUP_PIDS` 关闭）。
+
+---
+
+## 版本号规范（SemVer）
+
+从 `v1.1.0` 起统一采用独立语义化版本 `v<主>.<次>.<修>`（四处严格一致）：
+
+- **`uname -r`**：`6.6.165-android15-8-laudamod-v1.1.0-4k`
+- **GitHub Release Tag**：`v1.1.0`
+- **AK3 刷机包名**：`LaudaMod-Kernel-dash-v1.1.0-6.6.165-SukiSU-AK3.zip`
+- **AK3 横幅**：`LaudaMod Kernel v1.1.0 (6.6.165 / SukiSU-Nova) for dash`
+
+*(注：首个真机验证版对应此前的 `v6.6.165-r2`；新增特性升次版本，小修复升修订号，跨大 KMI 如 6.12 升主版本。)*
 
 ---
 

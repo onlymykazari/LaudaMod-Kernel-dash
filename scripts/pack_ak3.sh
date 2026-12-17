@@ -91,7 +91,7 @@ p, ver = sys.argv[1], sys.argv[2]
 txt = open(p, "r", encoding="utf-8").read()
 txt = txt.replace(
     "kernel.string=LaudaMod GKI Kernel (SukiSU-Ultra) for dash",
-    f"kernel.string=LaudaMod GKI Kernel ({ver}) for dash",
+    f"kernel.string=LaudaMod Kernel {ver} for dash",
     1,
 )
 open(p, "w", encoding="utf-8").write(txt)

@@ -3,6 +3,11 @@ name: Build dash AnyKernel3 GKI Kernel (6.6.165 + SukiSU-Nova)
 on:
   workflow_dispatch:
     inputs:
+      kernel_version:
+        description: 'LaudaMod Kernel SemVer version (e.g. v1.1.0 -> uname 6.6.165-android15-8-laudamod-v1.1.0-4k)'
+        required: true
+        default: 'v1.1.0'
+        type: string
       sukisu_repo:
         description: 'SukiSU-Nova git repository URL'
         required: true
@@ -18,18 +23,8 @@ on:
         required: false
         default: false
         type: boolean
-      localversion_tag:
-        description: 'Suffix in uname -r (6.6.165-android15-8-<tag>-4k)'
-        required: true
-        default: 'laudamod'
-        type: string
-      release_tag:
-        description: 'Version label stamped into zip name & AnyKernel3 banner (e.g. r2)'
-        required: true
-        default: 'r2'
-        type: string
       publish_release:
-        description: 'Also publish AnyKernel3 zip as a GitHub Release'
+        description: 'Also publish AnyKernel3 zip as a GitHub Release tagged with kernel_version'
         required: false
         default: false
         type: boolean
@@ -62,7 +57,7 @@ jobs:
           SUKISU_REPO: ${{ inputs.sukisu_repo }}
           SUKISU_BRANCH: ${{ inputs.sukisu_branch }}
           ENABLE_KPM: ${{ inputs.enable_kpm }}
-          LOCALVERSION_TAG: ${{ inputs.localversion_tag }}
+          LOCALVERSION_TAG: laudamod-${{ inputs.kernel_version }}
         run: |
           SCRIPT_DIR="$( [ -d kernel_ak3/scripts ] && echo kernel_ak3/scripts || echo scripts )"
           bash "$SCRIPT_DIR/build_dash_gki.sh"
@@ -73,23 +68,24 @@ jobs:
           SCRIPT_DIR="$( [ -d kernel_ak3/scripts ] && echo kernel_ak3/scripts || echo scripts )"
           OUT_DIR="$RUNNER_TEMP/kernel_dist"
           bash "$SCRIPT_DIR/verify_image.sh" "$OUT_DIR/Image.lz4" --report "$RUNNER_TEMP/build_report.txt"
-          KVER="$(grep -oE '6\.6\.[0-9]+-android15-[0-9]+' "$RUNNER_TEMP/build_report.txt" | head -n1 || echo '6.6.165-android15-8')"
-          echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+          LINUX_VER="$(grep -oE '6\.6\.[0-9]+' "$RUNNER_TEMP/build_report.txt" | head -n1 || echo '6.6.165')"
+          KREL="$(tr -d '\r\n' < "$OUT_DIR/kernel.release")"
+          echo "linux_ver=$LINUX_VER" >> "$GITHUB_OUTPUT"
+          echo "krel=$KREL" >> "$GITHUB_OUTPUT"
 
       - name: Package AnyKernel3 zip for dash
         id: pack
         run: |
           SCRIPT_DIR="$( [ -d kernel_ak3/scripts ] && echo kernel_ak3/scripts || echo scripts )"
           OUT_DIR="$RUNNER_TEMP/kernel_dist"
-          KVER="${{ steps.verify.outputs.kver }}"
-          TAG="${{ inputs.release_tag }}"
-          STAMP="$(date +%Y%m%d)"
-          ZIP_NAME="LaudaMod-GKI-dash-${KVER}-SukiSU-${TAG}-${STAMP}-AK3.zip"
+          VER="${{ inputs.kernel_version }}"
+          LINUX_VER="${{ steps.verify.outputs.linux_ver }}"
+          ZIP_NAME="LaudaMod-Kernel-dash-${VER}-${LINUX_VER}-SukiSU-AK3.zip"
           OUT_ZIP="$RUNNER_TEMP/release/$ZIP_NAME"
           bash "$SCRIPT_DIR/pack_ak3.sh" \
             --image "$OUT_DIR/Image.lz4" \
             --out "$OUT_ZIP" \
-            --version "SukiSU-Nova ${KVER} ${TAG}"
+            --version "${VER} (${LINUX_VER} / SukiSU-Nova)"
           cp "$RUNNER_TEMP/build_report.txt" "$RUNNER_TEMP/release/"
           cp "$OUT_DIR/kmi_report.txt" "$RUNNER_TEMP/release/"
           cp "$OUT_DIR/Image.lz4" "$RUNNER_TEMP/release/"
@@ -101,7 +97,7 @@ jobs:
       - name: Write GitHub Actions Summary
         run: |
           {
-            echo "## LaudaMod GKI Kernel (${{ steps.verify.outputs.kver }} / ${{ inputs.release_tag }})"
+            echo "## LaudaMod Kernel ${{ inputs.kernel_version }} (\`${{ steps.verify.outputs.krel }}\`)"
             echo '```'
             cat "$RUNNER_TEMP/release/build_report.txt"
             echo ""
@@ -112,7 +108,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dash-ak3-${{ steps.verify.outputs.kver }}-${{ inputs.release_tag }}
+          name: LaudaMod-Kernel-dash-${{ inputs.kernel_version }}-${{ steps.verify.outputs.linux_ver }}
           path: ${{ runner.temp }}/release/
           retention-days: 30
 
@@ -121,11 +117,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          REL_TAG="kernel-${{ steps.verify.outputs.kver }}-${{ inputs.release_tag }}-$(date +%Y%m%d)"
-          gh release create "$REL_TAG" \
+          VER="${{ inputs.kernel_version }}"
+          LINUX_VER="${{ steps.verify.outputs.linux_ver }}"
+          gh release create "$VER" \
             "${{ steps.pack.outputs.out_zip }}" \
             "${{ steps.pack.outputs.out_zip }}.sha256" \
             "$RUNNER_TEMP/release/build_report.txt" \
             "$RUNNER_TEMP/release/kmi_report.txt" \
-            --title "LaudaMod GKI Kernel (${{ steps.verify.outputs.kver }} / SukiSU-Nova / ${{ inputs.release_tag }})" \
+            --title "LaudaMod Kernel ${VER} (Linux ${LINUX_VER} / SukiSU-Nova / dash)" \
             --notes-file "$RUNNER_TEMP/release/kmi_report.txt"
